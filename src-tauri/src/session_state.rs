@@ -3,11 +3,11 @@
 //! 保存するのは接続先の設定とタブ名だけで、パスワード・パスフレーズは決して保存しない。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::json_file::JsonFile;
 
 pub const MAX_TABS: usize = 100;
 pub const MAX_TITLE_CHARS: usize = 60;
@@ -34,6 +34,8 @@ pub enum SessionStateError {
         source: serde_json::Error,
     },
 }
+
+crate::impl_from_json_file_error!(SessionStateError);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,56 +72,25 @@ pub struct SessionState {
 
 #[derive(Debug)]
 pub struct SessionStateStore {
-    path: PathBuf,
-    lock: Mutex<()>,
-    counter: AtomicU64,
+    file: JsonFile,
 }
 
 impl SessionStateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-            counter: AtomicU64::new(0),
+            file: JsonFile::new(path),
         }
-    }
-
-    // ロックの毒化は保護対象のデータを持たないため無視してよい。
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 保存済みのタブ構成。ファイルがなければ空。壊れていればエラー。
     pub fn load(&self) -> Result<SessionState, SessionStateError> {
-        let _guard = self.guard();
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|source| SessionStateError::Parse {
-                path: self.path.display().to_string(),
-                source,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionState::default()),
-            Err(e) => Err(SessionStateError::Io {
-                context: format!("{} の読み込み", self.path.display()),
-                source: e,
-            }),
-        }
+        Ok(self.file.load()?)
     }
 
     /// 検証して保存し、保存した（秘密情報を除いた）内容を返す。
     pub fn save(&self, state: SessionState) -> Result<SessionState, SessionStateError> {
         let state = sanitize(state)?;
-        let text = serde_json::to_string_pretty(&state).map_err(|e| SessionStateError::Io {
-            context: "シリアライズ".into(),
-            source: std::io::Error::other(e),
-        })?;
-        let _guard = self.guard();
-        let unique = self.counter.fetch_add(1, Ordering::Relaxed);
-        crate::atomic_file::write_private(&self.path, text.as_bytes(), unique).map_err(|e| {
-            SessionStateError::Io {
-                context: format!("{} の書き込み", self.path.display()),
-                source: e,
-            }
-        })?;
+        self.file.save(&state)?;
         Ok(state)
     }
 }

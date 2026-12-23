@@ -5,11 +5,11 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::json_file::JsonFile;
 
 pub const MAX_SNIPPETS: usize = 100;
 pub const MAX_NAME_CHARS: usize = 60;
@@ -36,6 +36,8 @@ pub enum SnippetError {
     },
 }
 
+crate::impl_from_json_file_error!(SnippetError);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snippet {
@@ -57,56 +59,25 @@ fn default_true() -> bool {
 
 #[derive(Debug)]
 pub struct SnippetStore {
-    path: PathBuf,
-    lock: Mutex<()>,
-    counter: AtomicU64,
+    file: JsonFile,
 }
 
 impl SnippetStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-            counter: AtomicU64::new(0),
+            file: JsonFile::new(path),
         }
-    }
-
-    // ロックの毒化は保護対象のデータを持たないため無視してよい。
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 保存済みの一覧。ファイルがなければ空。壊れていればエラー。
     pub fn load(&self) -> Result<Vec<Snippet>, SnippetError> {
-        let _guard = self.guard();
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|source| SnippetError::Parse {
-                path: self.path.display().to_string(),
-                source,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(SnippetError::Io {
-                context: format!("{} の読み込み", self.path.display()),
-                source: e,
-            }),
-        }
+        Ok(self.file.load()?)
     }
 
     /// 検証して保存し、保存した内容（名前の前後の空白を除いたもの）を返す。
     pub fn save(&self, snippets: Vec<Snippet>) -> Result<Vec<Snippet>, SnippetError> {
         let snippets = validate(snippets)?;
-        let text = serde_json::to_string_pretty(&snippets).map_err(|e| SnippetError::Io {
-            context: "シリアライズ".into(),
-            source: std::io::Error::other(e),
-        })?;
-        let _guard = self.guard();
-        let unique = self.counter.fetch_add(1, Ordering::Relaxed);
-        crate::atomic_file::write_private(&self.path, text.as_bytes(), unique).map_err(|e| {
-            SnippetError::Io {
-                context: format!("{} の書き込み", self.path.display()),
-                source: e,
-            }
-        })?;
+        self.file.save(&snippets)?;
         Ok(snippets)
     }
 }

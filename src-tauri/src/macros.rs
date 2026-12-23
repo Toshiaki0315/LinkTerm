@@ -7,11 +7,11 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::json_file::JsonFile;
 
 pub const MAX_MACROS: usize = 100;
 pub const MAX_NAME_CHARS: usize = 60;
@@ -39,6 +39,8 @@ pub enum MacroError {
     },
 }
 
+crate::impl_from_json_file_error!(MacroError);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Macro {
@@ -50,56 +52,25 @@ pub struct Macro {
 
 #[derive(Debug)]
 pub struct MacroStore {
-    path: PathBuf,
-    lock: Mutex<()>,
-    counter: AtomicU64,
+    file: JsonFile,
 }
 
 impl MacroStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-            counter: AtomicU64::new(0),
+            file: JsonFile::new(path),
         }
-    }
-
-    // ロックの毒化は保護対象のデータを持たないため無視してよい。
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 保存済みの一覧。ファイルがなければ空。壊れていればエラー。
     pub fn load(&self) -> Result<Vec<Macro>, MacroError> {
-        let _guard = self.guard();
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|source| MacroError::Parse {
-                path: self.path.display().to_string(),
-                source,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(MacroError::Io {
-                context: format!("{} の読み込み", self.path.display()),
-                source: e,
-            }),
-        }
+        Ok(self.file.load()?)
     }
 
     /// 検証して保存し、保存した内容（名前の前後の空白を除いたもの）を返す。
     pub fn save(&self, macros: Vec<Macro>) -> Result<Vec<Macro>, MacroError> {
         let macros = validate(macros)?;
-        let text = serde_json::to_string_pretty(&macros).map_err(|e| MacroError::Io {
-            context: "シリアライズ".into(),
-            source: std::io::Error::other(e),
-        })?;
-        let _guard = self.guard();
-        let unique = self.counter.fetch_add(1, Ordering::Relaxed);
-        crate::atomic_file::write_private(&self.path, text.as_bytes(), unique).map_err(|e| {
-            MacroError::Io {
-                context: format!("{} の書き込み", self.path.display()),
-                source: e,
-            }
-        })?;
+        self.file.save(&macros)?;
         Ok(macros)
     }
 }

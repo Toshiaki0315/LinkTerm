@@ -44,6 +44,8 @@ const KEYCHAIN_SERVICE: &str = "com.linkterm.app";
 const HOST_KEY_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SSH_KEEPALIVE: Duration = Duration::from_secs(30);
+/// SSH の接続（踏み台1段ごと）を待つ時間。応答しない相手で、接続が終わらなくなるのを防ぐ。
+const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TERM: &str = "xterm-256color";
 /// 選べる端末の種類（TERM）。リモートへ送る文字列なので、許可したものだけを通す。
 const TERM_TYPES: &[&str] = &[
@@ -296,7 +298,8 @@ pub async fn start_local_shell(
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SshAuthRequest {
     Password {
-        password: String,
+        /// 受け取った時点から、解放時に消去される型で持つ（途中でエラーになっても残さない）。
+        password: Zeroizing<String>,
         remember: bool,
     },
     /// Keychain に保存済みのパスワードを使う。
@@ -304,7 +307,7 @@ pub enum SshAuthRequest {
     #[serde(rename_all = "camelCase")]
     KeyFile {
         path: PathBuf,
-        passphrase: Option<String>,
+        passphrase: Option<Zeroizing<String>>,
     },
     Agent,
 }
@@ -384,7 +387,6 @@ pub async fn start_ssh(state: State<'_, AppState>, req: StartSsh) -> CommandResu
             password,
             remember: r,
         } => {
-            let password = Zeroizing::new(password);
             if r {
                 remember = Some(password.clone());
             }
@@ -399,7 +401,7 @@ pub async fn start_ssh(state: State<'_, AppState>, req: StartSsh) -> CommandResu
         SshAuthRequest::KeyFile { path, passphrase } => SshAuth::PrivateKey {
             // 空なら、`~/.ssh/config` の IdentityFile から選ぶ。
             path: pick_identity_file(&path, &target.identity_files, home_dir().as_deref())?,
-            passphrase: passphrase.map(Zeroizing::new),
+            passphrase,
         },
         SshAuthRequest::Agent => SshAuth::Agent,
     };
@@ -421,6 +423,7 @@ pub async fn start_ssh(state: State<'_, AppState>, req: StartSsh) -> CommandResu
             size: size(req.cols, req.rows)?,
             term: term_for(req.term_type.as_deref())?,
             keepalive_interval: Some(SSH_KEEPALIVE),
+            connect_timeout: SSH_CONNECT_TIMEOUT,
             jump_hosts: build_jump_hosts(&config, &target.jumps, &target.username),
             forwards,
             dynamic_forwards,

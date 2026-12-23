@@ -4,11 +4,11 @@
 //! 保存ファイルの手編集や古い版との差異に備え、読み込み・保存の両方で検証する。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::json_file::JsonFile;
 
 pub const DEFAULT_FONT_FAMILY: &str = r#"Menlo, Monaco, "Courier New", monospace"#;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<u16> = 8..=72;
@@ -37,6 +37,8 @@ pub enum SettingsError {
         source: serde_json::Error,
     },
 }
+
+crate::impl_from_json_file_error!(SettingsError);
 
 /// 起動時に開くターミナル。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -217,59 +219,26 @@ impl Settings {
 
 #[derive(Debug)]
 pub struct SettingsStore {
-    path: PathBuf,
-    lock: Mutex<()>,
-    counter: AtomicU64,
+    file: JsonFile,
 }
 
 impl SettingsStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-            counter: AtomicU64::new(0),
+            file: JsonFile::new(path),
         }
     }
 
     /// 保存済みの設定。ファイルがなければ既定値。壊れていればエラー。
     pub fn load(&self) -> Result<Settings, SettingsError> {
-        let _guard = self.guard();
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str::<Settings>(&text)
-                .map_err(|source| SettingsError::Parse {
-                    path: self.path.display().to_string(),
-                    source,
-                })?
-                .validated(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(e) => Err(SettingsError::Io {
-                context: format!("{} の読み込み", self.path.display()),
-                source: e,
-            }),
-        }
+        self.file.load::<Settings>()?.validated()
     }
 
     /// 検証して保存し、保存した（正規化済みの）値を返す。
     pub fn save(&self, settings: Settings) -> Result<Settings, SettingsError> {
         let settings = settings.validated()?;
-        let text = serde_json::to_string_pretty(&settings).map_err(|e| SettingsError::Io {
-            context: "シリアライズ".into(),
-            source: std::io::Error::other(e),
-        })?;
-        let _guard = self.guard();
-        let unique = self.counter.fetch_add(1, Ordering::Relaxed);
-        crate::atomic_file::write_private(&self.path, text.as_bytes(), unique).map_err(|e| {
-            SettingsError::Io {
-                context: format!("{} の書き込み", self.path.display()),
-                source: e,
-            }
-        })?;
+        self.file.save(&settings)?;
         Ok(settings)
-    }
-
-    // ロックの毒化は保護対象のデータを持たないため無視してよい。
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

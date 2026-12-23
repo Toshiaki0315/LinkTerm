@@ -5,6 +5,7 @@ pub mod export;
 pub mod file_dialogs;
 pub mod fonts;
 pub mod highlights;
+pub mod json_file;
 pub mod keybindings;
 pub mod macros;
 pub mod manager;

@@ -149,7 +149,12 @@ impl SessionLogger {
             ));
         }
         let mut options = OpenOptions::new();
-        options.create(true).write(true).mode(0o600);
+        // シンボリックリンクは辿らない（リンクの先のファイルを、切り詰めたり書き換えたりしない）。
+        options
+            .create(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
         if config.append {
             options.append(true);
         }
@@ -408,6 +413,20 @@ mod tests {
             timestamps: false,
             append,
         }
+    }
+
+    #[test]
+    fn open_refuses_to_write_through_a_symlink() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("important");
+        std::fs::write(&target, "keep\n").unwrap();
+        let link = dir.join("s.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for append in [false, true] {
+            assert!(SessionLogger::open(&config(link.clone(), append)).is_err());
+        }
+        // リンクの先は、内容も変わらない。
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
     }
 
     #[test]

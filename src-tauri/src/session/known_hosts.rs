@@ -64,10 +64,16 @@ pub async fn verify_host_key(
                 )))
             }
         }
-        HostKeyStatus::Mismatch { expected } => Err(TerminalError::HostKeyRejected(format!(
-            "{host}:{port} のホスト鍵が変更されています（保存済み: {expected}, 提示: {fingerprint}）"
-        ))),
+        HostKeyStatus::Mismatch { expected } => {
+            Err(changed_key(host, port, &expected, fingerprint))
+        }
     }
+}
+
+fn changed_key(host: &str, port: u16, saved: &str, presented: &str) -> TerminalError {
+    TerminalError::HostKeyRejected(format!(
+        "{host}:{port} のホスト鍵が変更されています（保存済み: {saved}, 提示: {presented}）"
+    ))
 }
 
 fn key(host: &str, port: u16) -> String {
@@ -87,8 +93,14 @@ impl KnownHostsStore for InMemoryKnownHosts {
 
     fn save(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), TerminalError> {
         let mut items = self.items.lock().expect("known_hostsのロックが破損");
-        items.insert(key(host, port), fingerprint.into());
-        Ok(())
+        match items.get(&key(host, port)) {
+            Some(saved) if saved == fingerprint => Ok(()),
+            Some(saved) => Err(changed_key(host, port, saved, fingerprint)),
+            None => {
+                items.insert(key(host, port), fingerprint.into());
+                Ok(())
+            }
+        }
     }
 }
 
@@ -136,27 +148,22 @@ impl KnownHostsStore for FileKnownHosts {
         // ロックの毒化は保護対象のデータを持たないため無視してよい。
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = self.read()?;
-        all.insert(key(host, port), fingerprint.into());
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| TerminalError::io(format!("{} の作成", dir.display()), e))?;
+        match all.get(&key(host, port)) {
+            Some(saved) if saved == fingerprint => return Ok(()),
+            Some(saved) => return Err(changed_key(host, port, saved, fingerprint)),
+            None => {}
         }
+        all.insert(key(host, port), fingerprint.into());
         let text = serde_json::to_string_pretty(&all).map_err(|e| {
             TerminalError::io("known_hostsのシリアライズ", std::io::Error::other(e))
         })?;
-        // 一時ファイルに書いてから置き換え、途中で失敗しても元のファイルを壊さない。
-        let tmp = self.path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            self.tmp_counter.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = std::fs::write(&tmp, text)
-            .and_then(|()| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| TerminalError::io(format!("{} の書き込み", self.path.display()), e));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        // 所有者だけが読み書きできる一時ファイルに書いてから置き換える（途中で失敗しても元を壊さない）。
+        crate::atomic_file::write_private(
+            &self.path,
+            text.as_bytes(),
+            self.tmp_counter.fetch_add(1, Ordering::Relaxed),
+        )
+        .map_err(|e| TerminalError::io(format!("{} の書き込み", self.path.display()), e))
     }
 }
 
@@ -258,6 +265,28 @@ mod tests {
         let b = FileKnownHosts::new(&path);
         assert_eq!(b.lookup("h", 22).unwrap().as_deref(), Some("SHA256:a"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_never_replaces_a_different_saved_key_and_keeps_the_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("linkterm-kh-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("known_hosts.json");
+        let store = FileKnownHosts::new(&path);
+        store.save("h", 22, "SHA256:a").unwrap();
+        // 同じ鍵の保存は何度でもよい。
+        store.save("h", 22, "SHA256:a").unwrap();
+        // 別の鍵では上書きしない（2つの接続が同時に承認されても、後勝ちにしない）。
+        let err = store.save("h", 22, "SHA256:b").unwrap_err();
+        assert!(matches!(err, TerminalError::HostKeyRejected(_)), "{err}");
+        assert_eq!(store.lookup("h", 22).unwrap().as_deref(), Some("SHA256:a"));
+        let memory = InMemoryKnownHosts::default();
+        memory.save("h", 22, "SHA256:a").unwrap();
+        assert!(memory.save("h", 22, "SHA256:b").is_err());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

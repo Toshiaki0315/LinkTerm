@@ -4,11 +4,11 @@
 //! 同じ接続先をまとめる（重複を除く）処理は、接続先の同一性を知っているフロントエンドが行う。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::json_file::JsonFile;
 
 /// 保存する件数の上限。
 pub const MAX_RECENT: usize = 20;
@@ -31,6 +31,8 @@ pub enum RecentError {
     },
 }
 
+crate::impl_from_json_file_error!(RecentError);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentConnection {
@@ -42,39 +44,19 @@ pub struct RecentConnection {
 
 #[derive(Debug)]
 pub struct RecentStore {
-    path: PathBuf,
-    lock: Mutex<()>,
-    counter: AtomicU64,
+    file: JsonFile,
 }
 
 impl RecentStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-            counter: AtomicU64::new(0),
+            file: JsonFile::new(path),
         }
-    }
-
-    // ロックの毒化は保護対象のデータを持たないため無視してよい。
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 保存済みの一覧（新しい順）。ファイルがなければ空。壊れていればエラー。
     pub fn load(&self) -> Result<Vec<RecentConnection>, RecentError> {
-        let _guard = self.guard();
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|source| RecentError::Parse {
-                path: self.path.display().to_string(),
-                source,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(RecentError::Io {
-                context: format!("{} の読み込み", self.path.display()),
-                source: e,
-            }),
-        }
+        Ok(self.file.load()?)
     }
 
     /// 検証して保存し、保存した（秘密情報を除いた）内容を返す。
@@ -83,18 +65,7 @@ impl RecentStore {
         entries: Vec<RecentConnection>,
     ) -> Result<Vec<RecentConnection>, RecentError> {
         let entries = sanitize(entries)?;
-        let text = serde_json::to_string_pretty(&entries).map_err(|e| RecentError::Io {
-            context: "シリアライズ".into(),
-            source: std::io::Error::other(e),
-        })?;
-        let _guard = self.guard();
-        let unique = self.counter.fetch_add(1, Ordering::Relaxed);
-        crate::atomic_file::write_private(&self.path, text.as_bytes(), unique).map_err(|e| {
-            RecentError::Io {
-                context: format!("{} の書き込み", self.path.display()),
-                source: e,
-            }
-        })?;
+        self.file.save(&entries)?;
         Ok(entries)
     }
 }

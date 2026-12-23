@@ -220,6 +220,8 @@ pub struct Negotiator {
     naws: bool,
     ttype: bool,
     sga: bool,
+    /// こちらが SGA を提供すると答えたか（`DO SGA` への応答を一度だけにする）。
+    will_sga: bool,
     echo: bool,
 }
 
@@ -232,6 +234,7 @@ impl Negotiator {
             naws: false,
             ttype: false,
             sga: false,
+            will_sga: false,
             echo: false,
         }
     }
@@ -242,7 +245,8 @@ impl Negotiator {
             TelnetEvent::Data(_) => Vec::new(),
             TelnetEvent::Negotiate { verb, option } => self.negotiate(*verb, *option),
             TelnetEvent::Subnegotiation { option, data } => {
-                if *option == OPT_TTYPE && data.first() == Some(&TTYPE_SEND) {
+                // 合意していないオプションの問い合わせには答えない。
+                if self.ttype && *option == OPT_TTYPE && data.first() == Some(&TTYPE_SEND) {
                     let mut out = vec![IAC, SB, OPT_TTYPE, TTYPE_IS];
                     out.extend(escape_iac(self.term.as_bytes()));
                     out.extend([IAC, SE]);
@@ -272,7 +276,13 @@ impl Negotiator {
                     vec![IAC, WILL, OPT_TTYPE]
                 }
             }
-            (Verb::Do, OPT_SGA) => vec![IAC, WILL, OPT_SGA],
+            (Verb::Do, OPT_SGA) => {
+                if std::mem::replace(&mut self.will_sga, true) {
+                    Vec::new()
+                } else {
+                    vec![IAC, WILL, OPT_SGA]
+                }
+            }
             (Verb::Do, opt) => vec![IAC, WONT, opt],
             // サーバーが機能を提供する側（WILL を受ける）
             (Verb::Will, OPT_ECHO) => {
@@ -311,6 +321,13 @@ impl Negotiator {
             (Verb::Dont, OPT_TTYPE) => {
                 self.ttype = false;
                 Vec::new()
+            }
+            (Verb::Dont, OPT_SGA) => {
+                if std::mem::replace(&mut self.will_sga, false) {
+                    vec![IAC, WONT, OPT_SGA]
+                } else {
+                    Vec::new()
+                }
             }
             // 拒否済みオプションへの WONT/DONT には応答しない。
             (Verb::Wont | Verb::Dont, _) => Vec::new(),
@@ -532,6 +549,30 @@ mod tests {
     fn resize_without_naws_returns_none() {
         let mut n = Negotiator::new("xterm", 80, 24);
         assert_eq!(n.resize(100, 30), None);
+    }
+
+    #[test]
+    fn repeated_do_sga_is_answered_once_and_ttype_is_sent_only_after_agreeing() {
+        let mut n = Negotiator::new("xterm", 80, 24);
+        let do_sga = TelnetEvent::Negotiate {
+            verb: Verb::Do,
+            option: OPT_SGA,
+        };
+        assert_eq!(n.handle(&do_sga), vec![IAC, WILL, OPT_SGA]);
+        // 応答に再び DO を返す相手と、無限に往復しない。
+        assert_eq!(n.handle(&do_sga), Vec::<u8>::new());
+
+        let send = TelnetEvent::Subnegotiation {
+            option: OPT_TTYPE,
+            data: vec![TTYPE_SEND],
+        };
+        // TTYPE に合意していないうちは、端末名を答えない。
+        assert_eq!(n.handle(&send), Vec::<u8>::new());
+        n.handle(&TelnetEvent::Negotiate {
+            verb: Verb::Do,
+            option: OPT_TTYPE,
+        });
+        assert!(!n.handle(&send).is_empty());
     }
 
     #[test]

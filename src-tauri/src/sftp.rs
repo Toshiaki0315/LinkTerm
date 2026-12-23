@@ -74,9 +74,8 @@ pub trait RemoteFs: Send + Sync {
     /// 存在しなければ `None`。
     async fn stat(&self, path: &str) -> Result<Option<RemoteStat>, SftpError>;
     async fn open_read(&self, path: &str) -> Result<RemoteReader, SftpError>;
-    /// 作成（既存なら切り詰め）して書き込む。
-    async fn open_write(&self, path: &str) -> Result<RemoteWriter, SftpError>;
-    /// 新しく作って書き込む。同名のものがすでにあれば失敗する（排他的な作成。一時ファイル用）。
+    /// 新しく作って書き込む。同名のものがすでにあれば失敗する（排他的な作成）。
+    /// 既存のファイルを切り詰める開き方は用意しない（確認のあとで作られたファイルを壊さないため）。
     async fn create_new(&self, path: &str) -> Result<RemoteWriter, SftpError>;
     async fn mkdir(&self, path: &str) -> Result<(), SftpError>;
     async fn remove_file(&self, path: &str) -> Result<(), SftpError>;
@@ -373,13 +372,20 @@ async fn replace_remote(fs: &dyn RemoteFs, temp: &str, target: &str) -> Result<(
     fs.rename(target, &backup).await.map_err(kept)?;
     match fs.rename(temp, target).await {
         Ok(()) => {
+            // 置き換えは済んでいる。退避分が消せなくても失敗にはしない（隠しファイルが残るだけ）。
             let _ = fs.remove_file(&backup).await;
             Ok(())
         }
-        Err(e) => {
-            let _ = fs.rename(&backup, target).await;
-            Err(kept(e))
-        }
+        Err(e) => match fs.rename(&backup, target).await {
+            Ok(()) => Err(kept(e)),
+            // 元に戻せなかった。元の内容がどこにあるかを必ず知らせる。
+            Err(restore) => Err(SftpError::Remote {
+                context: format!(
+                    "{target} の置き換え（元の内容は {backup} に、アップロードした内容は {temp} に残しています）"
+                ),
+                message: format!("{e} / 元に戻せません: {restore}"),
+            }),
+        },
     }
 }
 
@@ -387,6 +393,7 @@ async fn replace_remote(fs: &dyn RemoteFs, temp: &str, target: &str) -> Result<(
 ///
 /// すでにあるファイル（`existed`）は、同じフォルダーの一時ファイルへ書いてから置き換える。
 /// 書き込みが失敗・中止しても、もとの内容は壊れない。新しいファイルは、失敗したら書きかけを消す。
+/// ここで消すのは自分で作ったファイルだけ（作成に失敗したときは何も消さない）。
 async fn put_remote(
     fs: &dyn RemoteFs,
     local_path: &Path,
@@ -404,11 +411,8 @@ async fn put_remote(
     } else {
         remote_path.to_owned()
     };
-    let mut writer = if existed {
-        fs.create_new(&write_path).await?
-    } else {
-        fs.open_write(&write_path).await?
-    };
+    // どちらも排他的に作る。確認のあとで同名のファイルが作られていたら、壊さずに失敗する。
+    let mut writer = fs.create_new(&write_path).await?;
     let result = copy_with_progress(
         &mut reader,
         &mut writer,
@@ -434,6 +438,11 @@ async fn put_remote(
             Err(e)
         }
     }
+}
+
+/// 大きさの合計。サーバーが申告する値は信用できないので、あふれたら上限で止める。
+fn total_size(sizes: impl IntoIterator<Item = u64>) -> u64 {
+    sizes.into_iter().fold(0, u64::saturating_add)
 }
 
 /// フォルダー転送で扱う、ファイル・フォルダーの数の上限。
@@ -601,7 +610,7 @@ pub async fn download_dir(
         }
     }
     let (items, skipped) = scan_remote(fs, remote_dir).await?;
-    let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+    let total = total_size(items.iter().filter(|i| !i.is_dir).map(|i| i.size));
     let top = create_unique_dir(dest_dir, name)?;
     let result = async {
         let mut done = 0u64;
@@ -687,7 +696,7 @@ pub async fn upload_dir(
     let name = validate_file_name(name)?;
     let remote_root = join_remote(remote_parent, name);
     let (items, skipped) = scan_local(local_dir)?;
-    let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+    let total = total_size(items.iter().filter(|i| !i.is_dir).map(|i| i.size));
 
     let root_existed = match fs.stat(&remote_root).await? {
         Some(s) if !s.is_dir => {
@@ -734,10 +743,7 @@ pub async fn upload_dir(
                     )));
                 }
                 Some(_) => true,
-                None => {
-                    created_files.push(remote_path.clone());
-                    false
-                }
+                None => false,
             };
             let base = done;
             let n = put_remote(
@@ -750,6 +756,10 @@ pub async fn upload_dir(
                 &mut |d, _| on_progress(base + d, total.max(base + d)),
             )
             .await?;
+            // 書きかけは `put_remote` が自分で消す。ここに記録するのは、作り終えたファイルだけ。
+            if !existed {
+                created_files.push(remote_path);
+            }
             done += n;
             files += 1;
         }
@@ -884,18 +894,6 @@ mod adapter {
             Ok(Box::new(file))
         }
 
-        async fn open_write(&self, path: &str) -> Result<RemoteWriter, SftpError> {
-            let file = self
-                .0
-                .open_with_flags(
-                    path,
-                    OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-                )
-                .await
-                .map_err(|e| remote(&format!("{path} を作成"), e))?;
-            Ok(Box::new(file))
-        }
-
         async fn create_new(&self, path: &str) -> Result<RemoteWriter, SftpError> {
             let file = self
                 .0
@@ -959,6 +957,10 @@ mod tests {
         fail_write_after: Option<usize>,
         /// 名前の変更をすべて失敗させる。
         reject_rename: bool,
+        /// 成功させる名前の変更の残り回数。使い切ると以後は失敗する（`None` は無制限）。
+        renames_allowed: Option<std::sync::atomic::AtomicUsize>,
+        /// 実際にはあるのに、`stat` では「ない」と答えるパス（確認のあとで他者が作った状況の試験用）。
+        hidden_from_stat: Vec<String>,
         /// 一覧にシンボリックリンクとして出すパス。
         symlinks: Vec<String>,
         /// 一覧に（実体のない）ファイルとして出すパス。不正な名前の試験用。
@@ -1075,6 +1077,9 @@ mod tests {
             Ok(out)
         }
         async fn stat(&self, path: &str) -> Result<Option<RemoteStat>, SftpError> {
+            if self.hidden_from_stat.iter().any(|h| h == path) {
+                return Ok(None);
+            }
             if let Some(d) = self.files.lock().unwrap().get(path) {
                 return Ok(Some(RemoteStat {
                     is_dir: false,
@@ -1096,7 +1101,13 @@ mod tests {
             })?;
             Ok(Box::new(Cursor::new(data)))
         }
-        async fn open_write(&self, path: &str) -> Result<RemoteWriter, SftpError> {
+        async fn create_new(&self, path: &str) -> Result<RemoteWriter, SftpError> {
+            if self.files.lock().unwrap().contains_key(path) {
+                return Err(SftpError::Remote {
+                    context: format!("{path} を作成"),
+                    message: "already exists".into(),
+                });
+            }
             self.files
                 .lock()
                 .unwrap()
@@ -1107,15 +1118,6 @@ mod tests {
                 written: 0,
                 fail_after: self.fail_write_after,
             }))
-        }
-        async fn create_new(&self, path: &str) -> Result<RemoteWriter, SftpError> {
-            if self.files.lock().unwrap().contains_key(path) {
-                return Err(SftpError::Remote {
-                    context: format!("{path} を作成"),
-                    message: "already exists".into(),
-                });
-            }
-            self.open_write(path).await
         }
         async fn mkdir(&self, path: &str) -> Result<(), SftpError> {
             self.dirs.lock().unwrap().insert(path.to_owned());
@@ -1132,6 +1134,16 @@ mod tests {
                     context: format!("{from} の名前の変更"),
                     message: "failure".into(),
                 });
+            }
+            if let Some(left) = &self.renames_allowed {
+                use std::sync::atomic::Ordering;
+                if left.load(Ordering::SeqCst) == 0 {
+                    return Err(SftpError::Remote {
+                        context: format!("{from} の名前の変更"),
+                        message: "failure".into(),
+                    });
+                }
+                left.fetch_sub(1, Ordering::SeqCst);
             }
             let data = files.remove(from).ok_or_else(|| SftpError::Remote {
                 context: format!("{from} の名前の変更"),
@@ -1446,6 +1458,59 @@ mod tests {
         assert_eq!(fs.file("/h/a.txt").unwrap(), b"old");
         assert!(err.contains(".part"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn new_upload_never_touches_a_file_that_appeared_after_the_check() {
+        let dir = temp_dir("ul-race");
+        let local = dir.join("a.txt");
+        std::fs::write(&local, b"new").unwrap();
+        // 確認（stat）では無かったのに、書く時点では他者が作っていた。
+        let fs = MemFs {
+            hidden_from_stat: vec!["/h/a.txt".into()],
+            ..MemFs::default()
+        }
+        .with_dir("/h")
+        .with_file("/h/a.txt", b"theirs");
+        let c = CancelToken::default();
+        let r = upload(&fs, &local, "/h", false, &c, &mut noop()).await;
+        assert!(r.is_err());
+        // 切り詰めも削除もしない。
+        assert_eq!(fs.file("/h/a.txt").unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn overwrite_that_cannot_restore_the_original_reports_where_it_is() {
+        let dir = temp_dir("ul-overwrite-norestore");
+        let local = dir.join("a.txt");
+        std::fs::write(&local, b"new").unwrap();
+        // 元のファイルの退避（1回）だけ成功し、置き換えも復元も失敗する。
+        let fs = MemFs {
+            renames_allowed: Some(std::sync::atomic::AtomicUsize::new(1)),
+            ..MemFs::default()
+        }
+        .with_dir("/h")
+        .with_file("/h/a.txt", b"old");
+        let c = CancelToken::default();
+        let err = upload(&fs, &local, "/h", true, &c, &mut noop())
+            .await
+            .unwrap_err()
+            .to_string();
+        let files = fs.files.lock().unwrap();
+        let (backup, _) = files.iter().find(|(_, d)| d.as_slice() == b"old").unwrap();
+        let (temp, _) = files.iter().find(|(_, d)| d.as_slice() == b"new").unwrap();
+        // 元の内容・新しい内容の両方の置き場所を知らせる。
+        assert!(err.contains(backup.as_str()), "{err}");
+        assert!(err.contains(temp.as_str()), "{err}");
+        drop(files);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn total_size_saturates_instead_of_overflowing() {
+        assert_eq!(total_size([1, 2, 3]), 6);
+        assert_eq!(total_size([u64::MAX, 5]), u64::MAX);
     }
 
     #[tokio::test]

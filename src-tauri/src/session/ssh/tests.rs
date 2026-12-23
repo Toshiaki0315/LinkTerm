@@ -381,6 +381,7 @@ fn config(port: u16, auth: SshAuth) -> SshConfig {
         size: TerminalSize::new(80, 24).unwrap(),
         term: "xterm-256color".into(),
         keepalive_interval: Some(Duration::from_secs(30)),
+        connect_timeout: Duration::from_secs(10),
         jump_hosts: vec![],
         forwards: vec![],
         dynamic_forwards: vec![],
@@ -612,6 +613,35 @@ async fn connection_refused_is_connection_failed() {
     )
     .await;
     assert!(matches!(r, Err(TerminalError::ConnectionFailed(_))));
+}
+
+#[tokio::test]
+async fn a_server_that_accepts_but_never_answers_times_out() {
+    // TCP は受け付けるが、SSH のあいさつを返さないサーバー。
+    let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let silent = tokio::spawn(async move {
+        let _held = l.accept().await;
+        std::future::pending::<()>().await;
+    });
+    let mut cfg = config(port, password("secret"));
+    cfg.connect_timeout = Duration::from_millis(200);
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        SshSession::connect(
+            cfg,
+            Arc::new(InMemoryKnownHosts::default()),
+            Arc::new(Approve(true)),
+        ),
+    )
+    .await
+    .expect("接続の試みが終わらない");
+    match r {
+        Err(TerminalError::ConnectionFailed(m)) => assert!(m.contains("応答"), "{m}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("接続できてしまった"),
+    }
+    silent.abort();
 }
 
 #[tokio::test]
@@ -1488,7 +1518,7 @@ async fn two_sftp_sessions_on_one_connection_work_independently() {
     use crate::sftp::RemoteFs;
     {
         use tokio::io::AsyncWriteExt;
-        let mut w = fa.open_write("/from-a.txt").await.unwrap();
+        let mut w = fa.create_new("/from-a.txt").await.unwrap();
         w.write_all(b"A").await.unwrap();
         w.shutdown().await.unwrap();
     }

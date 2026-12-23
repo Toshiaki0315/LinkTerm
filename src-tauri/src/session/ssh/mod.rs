@@ -4,6 +4,7 @@
 //! これにより受信待ち中でも送信できる。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +56,8 @@ pub struct SshConfig {
     pub size: TerminalSize,
     pub term: String,
     pub keepalive_interval: Option<Duration>,
+    /// 1つのホストへの接続（TCP・鍵交換）を待つ時間。ホスト鍵の承認を待つ時間は含めない。
+    pub connect_timeout: Duration,
     /// 経由する踏み台。先頭から順に接続する。
     pub jump_hosts: Vec<JumpHost>,
     /// ローカルポートフォワード（`-L`）。
@@ -121,6 +124,8 @@ struct ClientHandler {
     known_hosts: Arc<dyn KnownHostsStore>,
     approver: Arc<dyn HostKeyApprover>,
     rejection: Arc<Mutex<Option<TerminalError>>>,
+    /// ホスト鍵の承認を利用者に求めている間だけ `true`（接続のタイムアウトに数えないため）。
+    approving: Arc<AtomicBool>,
     /// リモートフォワード（`-R`）で、サーバーが開くチャネルの中継先。キーはサーバー側の待ち受けポート。
     remote_forwards: RemoteTable,
     /// エージェント転送を許す接続先（目的のホスト）だけが持つ、手元のエージェントのソケット。
@@ -196,15 +201,17 @@ impl client::Handler for ClientHandler {
             }
         }
         .to_string();
-        match verify_host_key(
+        self.approving.store(true, Ordering::SeqCst);
+        let verified = verify_host_key(
             self.known_hosts.as_ref(),
             self.approver.as_ref(),
             &self.host,
             self.port,
             &fingerprint,
         )
-        .await
-        {
+        .await;
+        self.approving.store(false, Ordering::SeqCst);
+        match verified {
             Ok(()) => Ok(true),
             Err(e) => {
                 if let Ok(mut slot) = self.rejection.lock() {
@@ -425,48 +432,97 @@ impl Hop<'_> {
     }
 }
 
+/// どの段（踏み台・目的のホスト）への接続でも共通の設定。
+#[derive(Clone)]
+struct ConnectContext {
+    client_config: Arc<client::Config>,
+    known_hosts: Arc<dyn KnownHostsStore>,
+    approver: Arc<dyn HostKeyApprover>,
+    /// 1段の接続（TCP・鍵交換）を待つ時間。
+    connect_timeout: Duration,
+}
+
 /// 1つのホストへ接続する。`via` があれば、その踏み台を通って（direct-tcpip で）接続する。
 /// ホスト鍵は、このホストのものを確認する。
 async fn open_hop(
     via: Option<(&Handle<ClientHandler>, &JumpHost)>,
     hop: Hop<'_>,
-    client_config: Arc<client::Config>,
-    known_hosts: Arc<dyn KnownHostsStore>,
-    approver: Arc<dyn HostKeyApprover>,
+    context: &ConnectContext,
     remote_forwards: RemoteTable,
     agent_socket: Option<PathBuf>,
 ) -> Result<Handle<ClientHandler>, TerminalError> {
+    let ConnectContext {
+        client_config,
+        known_hosts,
+        approver,
+        connect_timeout,
+    } = context.clone();
     let (host, port) = hop.address();
     let rejection = Arc::new(Mutex::new(None));
+    let approving = Arc::new(AtomicBool::new(false));
     let handler = ClientHandler {
         host: host.to_owned(),
         port,
         known_hosts,
         approver,
         rejection: rejection.clone(),
+        approving: approving.clone(),
         remote_forwards,
         agent_socket,
     };
-    let connected = match via {
-        None => client::connect(client_config, (host, port), handler).await,
-        Some((previous, previous_hop)) => {
-            let channel = previous
-                .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+    let connecting = async {
+        match via {
+            None => client::connect(client_config, (host, port), handler)
                 .await
-                .map_err(|e| {
-                    TerminalError::ConnectionFailed(format!(
-                        "踏み台 {}:{} が {host}:{port} への転送を許可しませんでした: {e}",
-                        previous_hop.host, previous_hop.port
-                    ))
-                })?;
-            client::connect_stream(client_config, channel.into_stream(), handler).await
+                .map_err(|e| connect_error(&hop, e)),
+            Some((previous, previous_hop)) => {
+                let channel = previous
+                    .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                    .await
+                    .map_err(|e| {
+                        TerminalError::ConnectionFailed(format!(
+                            "踏み台 {}:{} が {host}:{port} への転送を許可しませんでした: {e}",
+                            previous_hop.host, previous_hop.port
+                        ))
+                    })?;
+                client::connect_stream(client_config, channel.into_stream(), handler)
+                    .await
+                    .map_err(|e| connect_error(&hop, e))
+            }
         }
+    };
+    let connected = tokio::select! {
+        r = connecting => r,
+        () = stalled(connect_timeout, &approving) => Err(TerminalError::ConnectionFailed(format!(
+            "{} から{}秒以内に応答がありません",
+            hop.label(),
+            connect_timeout.as_secs_f32()
+        ))),
     };
     // ホスト鍵が拒否された場合、russh側のエラーより具体的な理由を優先する。
     if let Some(e) = rejection.lock().ok().and_then(|mut r| r.take()) {
         return Err(e);
     }
-    connected.map_err(|e| TerminalError::ConnectionFailed(format!("{} への接続: {e}", hop.label())))
+    connected
+}
+
+fn connect_error(hop: &Hop<'_>, e: russh::Error) -> TerminalError {
+    TerminalError::ConnectionFailed(format!("{} への接続: {e}", hop.label()))
+}
+
+/// 接続が `limit` のあいだ進まなければ戻る。ホスト鍵の承認を待っている時間は数えない
+/// （承認が済んでから、あらためて `limit` だけ待つ）。
+async fn stalled(limit: Duration, approving: &AtomicBool) {
+    const POLL: Duration = Duration::from_millis(100);
+    loop {
+        tokio::time::sleep(limit).await;
+        if !approving.load(Ordering::SeqCst) {
+            return;
+        }
+        while approving.load(Ordering::SeqCst) {
+            tokio::time::sleep(POLL).await;
+        }
+    }
 }
 
 impl SshSession {
@@ -490,11 +546,16 @@ impl SshSession {
         known_hosts: Arc<dyn KnownHostsStore>,
         approver: Arc<dyn HostKeyApprover>,
     ) -> Result<Self, TerminalError> {
-        let client_config = Arc::new(client::Config {
-            keepalive_interval: config.keepalive_interval,
-            keepalive_max: KEEPALIVE_MAX,
-            ..Default::default()
-        });
+        let context = ConnectContext {
+            client_config: Arc::new(client::Config {
+                keepalive_interval: config.keepalive_interval,
+                keepalive_max: KEEPALIVE_MAX,
+                ..Default::default()
+            }),
+            known_hosts,
+            approver,
+            connect_timeout: config.connect_timeout,
+        };
 
         // エージェント転送は、求めたときだけ。手元のエージェントがなければ、接続する前に失敗させる。
         let agent_socket = if config.agent_forwarding {
@@ -520,9 +581,7 @@ impl SshSession {
             let mut handle = open_hop(
                 via,
                 Hop::Jump(hop),
-                client_config.clone(),
-                known_hosts.clone(),
-                approver.clone(),
+                &context,
                 RemoteTable::default(),
                 // 踏み台には、エージェントを渡さない。
                 None,
@@ -539,9 +598,7 @@ impl SshSession {
                 host: &config.host,
                 port: config.port,
             },
-            client_config,
-            known_hosts,
-            approver,
+            &context,
             remote_table.clone(),
             agent_socket.clone(),
         )

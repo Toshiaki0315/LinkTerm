@@ -209,7 +209,14 @@ pub(crate) fn strip_secrets(values: &mut serde_json::Value) {
     }
 }
 
-fn validate(name: &str, values: &serde_json::Value) -> Result<String, ProfileError> {
+/// 表示を偽装できる文字（制御文字、文字の向きを変える書式文字）。
+fn is_deceptive_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// 名前を整えて検証する（保存・名前の変更・取り込みで共通）。
+fn validate_name(name: &str) -> Result<String, ProfileError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(ProfileError::Invalid("名前を入力してください".into()));
@@ -219,12 +226,22 @@ fn validate(name: &str, values: &serde_json::Value) -> Result<String, ProfileErr
             "名前は{MAX_NAME_CHARS}文字以内にしてください"
         )));
     }
+    if name.chars().any(is_deceptive_char) {
+        return Err(ProfileError::Invalid(
+            "名前に改行などの制御文字は使えません".into(),
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn validate(name: &str, values: &serde_json::Value) -> Result<String, ProfileError> {
+    let name = validate_name(name)?;
     if !values.is_object() {
         return Err(ProfileError::Invalid(
             "接続設定はオブジェクトで指定してください".into(),
         ));
     }
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 impl ProfileStore {
@@ -334,12 +351,7 @@ impl ProfileStore {
         name: &str,
         placement: Placement,
     ) -> Result<Option<Profile>, ProfileError> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-            return Err(ProfileError::Invalid(format!(
-                "名前は1〜{MAX_NAME_CHARS}文字で入力してください"
-            )));
-        }
+        let name = validate_name(name)?;
         let _guard = self.guard();
         let mut all = self.read()?;
         let Some(index) = all.iter().position(|p| p.id == id) else {
@@ -587,6 +599,19 @@ mod tests {
                 s.save(None, "n", bad),
                 Err(ProfileError::Invalid(_))
             ));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_with_control_or_direction_changing_characters_are_rejected() {
+        let (s, dir) = store("ctrl");
+        let a = s.save(None, "ok", ssh("h")).unwrap();
+        // 改行・エスケープ・文字の向きを変える制御文字は、表示の偽装に使える。
+        for bad in ["a\nb", "a\u{1b}[2Jb", "a\u{202e}b", "a\u{2066}b"] {
+            assert!(s.save(None, bad, ssh("h")).is_err(), "{bad:?}");
+            let p = Placement::normalized(None, &[]).unwrap();
+            assert!(s.update_meta(&a.id, bad, p).is_err(), "{bad:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

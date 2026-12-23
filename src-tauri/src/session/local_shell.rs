@@ -61,7 +61,11 @@ pub const INHERITED_TERMINAL_VARS: &[&str] = &["TERM_SESSION_ID", "ITERM_SESSION
 /// `portable-pty` 経由のローカルシェルセッション。環境変数は親プロセスから継承する。
 pub struct LocalShellSession {
     master: Box<dyn MasterPty + Send>,
-    writer: Option<Box<dyn Write + Send>>,
+    /// 書き込み専用スレッドへの送り口。PTY への書き込みは相手が読むまで戻らないことがあるので、
+    /// 非同期のタスクの中では行わない（出力の読み取りや、閉じる操作まで止めてしまう）。
+    writer: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// 書き込みスレッドで起きたエラー。次の `write` で返す。
+    write_error: Arc<Mutex<Option<std::io::Error>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     slave: SlaveHolder,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -117,9 +121,24 @@ impl LocalShellSession {
         let mut reader = pair.master.try_clone_reader().map_err(|e| {
             TerminalError::ConnectionFailed(format!("PTY読み取りを開始できません: {e}"))
         })?;
-        let writer = pair.master.take_writer().map_err(|e| {
+        let mut pty_writer = pair.master.take_writer().map_err(|e| {
             TerminalError::ConnectionFailed(format!("PTY書き込みを開始できません: {e}"))
         })?;
+        let (writer, mut pending) = mpsc::unbounded_channel::<Vec<u8>>();
+        let write_error = Arc::new(Mutex::new(None));
+        let thread_error = write_error.clone();
+        std::thread::spawn(move || {
+            // 送り口が捨てられる（閉じる）か、書き込みに失敗するまで続ける。
+            while let Some(data) = pending.blocking_recv() {
+                if let Err(e) = pty_writer
+                    .write_all(&data)
+                    .and_then(|()| pty_writer.flush())
+                {
+                    *thread_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                    break;
+                }
+            }
+        });
 
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         std::thread::spawn(move || {
@@ -140,6 +159,7 @@ impl LocalShellSession {
         Ok(Self {
             master: pair.master,
             writer: Some(writer),
+            write_error,
             killer,
             slave,
             rx,
@@ -151,11 +171,21 @@ impl LocalShellSession {
 #[async_trait]
 impl TerminalSession for LocalShellSession {
     async fn write(&mut self, data: &[u8]) -> Result<(), TerminalError> {
-        let writer = self.writer.as_mut().ok_or(TerminalError::Closed)?;
-        writer
-            .write_all(data)
-            .and_then(|()| writer.flush())
-            .map_err(|e| TerminalError::io("PTYへの書き込み", e))
+        let writer = self.writer.as_ref().ok_or(TerminalError::Closed)?;
+        let failed = || {
+            self.write_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+        };
+        if let Some(e) = failed() {
+            return Err(TerminalError::io("PTYへの書き込み", e));
+        }
+        // 受け口がない＝書き込みスレッドが失敗して終わっている。
+        writer.send(data.to_vec()).map_err(|_| match failed() {
+            Some(e) => TerminalError::io("PTYへの書き込み", e),
+            None => TerminalError::Closed,
+        })
     }
 
     async fn read(&mut self) -> Result<Option<Vec<u8>>, TerminalError> {
@@ -248,6 +278,20 @@ mod tests {
         s.write(b"ping\n").await.unwrap();
         assert!(collect(&mut s, "ping").await.contains("ping"));
         s.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_large_write_returns_even_while_the_output_is_not_being_read() {
+        let mut s = LocalShellSession::spawn(config("/bin/cat", &[])).unwrap();
+        // 読み取りを進めないまま、エコーで出力が詰まる量を一度に書く。
+        let data = b"0123456789abcdef\n".repeat(250_000);
+        let task = tokio::spawn(async move {
+            s.write(&data).await.unwrap();
+            // 詰まっていても、閉じられる。
+            s.close().await.unwrap();
+        });
+        let r = timeout(Duration::from_secs(5), task).await;
+        assert!(r.is_ok(), "書き込みが戻らない");
     }
 
     #[tokio::test]

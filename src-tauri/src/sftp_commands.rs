@@ -30,13 +30,17 @@ pub struct SftpState {
 }
 
 impl SftpState {
-    fn register(&self, transfer_id: &str) -> CancelToken {
+    /// 転送を登録する。同じ ID の転送が実行中なら、登録せずにエラー。
+    fn register(&self, transfer_id: &str) -> CommandResult<CancelToken> {
+        let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+        if transfers.contains_key(transfer_id) {
+            return Err(CommandError::Invalid(format!(
+                "転送 {transfer_id} はすでに実行中です"
+            )));
+        }
         let token = CancelToken::default();
-        self.transfers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(transfer_id.to_owned(), token.clone());
-        token
+        transfers.insert(transfer_id.to_owned(), token.clone());
+        Ok(token)
     }
 
     fn finish(&self, transfer_id: &str) {
@@ -215,7 +219,7 @@ pub async fn sftp_download(
 ) -> CommandResult<TransferResult> {
     let fs = sftp.fs_for(&state, &session_id).await?;
     let dir = default_download_dir(std::env::var_os("HOME").map(PathBuf::from))?;
-    let token = sftp.register(&transfer_id);
+    let token = sftp.register(&transfer_id)?;
     let mut on_progress = progress_emitter(&app, &transfer_id);
     let result = async {
         let is_dir = fs
@@ -257,7 +261,7 @@ pub async fn sftp_upload(
     req: UploadRequest,
 ) -> CommandResult<TransferResult> {
     let fs = sftp.fs_for(&state, &req.session_id).await?;
-    let token = sftp.register(&req.transfer_id);
+    let token = sftp.register(&req.transfer_id)?;
     let mut on_progress = progress_emitter(&app, &req.transfer_id);
     let local = std::path::Path::new(&req.local_path);
     let is_dir = local.is_dir();
@@ -329,11 +333,23 @@ mod tests {
     fn cancel_reaches_only_registered_transfers() {
         let s = SftpState::default();
         assert!(!s.cancel("t1"));
-        let token = s.register("t1");
+        let token = s.register("t1").unwrap();
         assert!(!token.is_cancelled());
         assert!(s.cancel("t1"));
         assert!(token.is_cancelled());
         s.finish("t1");
         assert!(!s.cancel("t1"));
+    }
+
+    #[test]
+    fn a_transfer_id_in_use_cannot_be_registered_again() {
+        let s = SftpState::default();
+        let first = s.register("t1").unwrap();
+        // 重複を許すと、先に終わった側が登録を消し、もう一方を中止できなくなる。
+        assert!(s.register("t1").is_err());
+        assert!(s.cancel("t1"));
+        assert!(first.is_cancelled());
+        s.finish("t1");
+        assert!(s.register("t1").is_ok());
     }
 }

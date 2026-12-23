@@ -103,6 +103,9 @@ pub struct ResolvedHost {
     /// 試す秘密鍵（`~` は展開済み）。設定の順。
     pub identity_files: Vec<PathBuf>,
     pub proxy_jump: Vec<JumpSpec>,
+    /// 設定ファイルの経由先の指定に従えない理由（解析できない `ProxyJump`、未対応の `ProxyCommand`）。
+    /// これがあるときに `proxy_jump` を空として直接つなぐと、踏み台を迂回してしまう。
+    pub proxy_error: Option<String>,
     /// `LocalForward`（`-L`）。設定の順。待ち受けは常に 127.0.0.1（`bind_address` は無視する）。
     pub local_forwards: Vec<LocalForward>,
     /// `DynamicForward`（`-D`）の待ち受けポート。設定の順。
@@ -207,6 +210,7 @@ enum Keyword {
     Port,
     IdentityFile,
     ProxyJump,
+    ProxyCommand,
     LocalForward,
     DynamicForward,
     RemoteForward,
@@ -369,15 +373,20 @@ fn expand_includes(
         };
         for arg in args {
             for file in include_targets(&arg, base, home) {
-                let Ok(canonical) = file.canonicalize() else {
-                    continue;
+                // 無いファイルは飛ばす（OpenSSH と同じ）。あるのに読めないものは、設定が欠けるのでエラー。
+                let unreadable = |source: std::io::Error| SshConfigError::Io {
+                    path: file.display().to_string(),
+                    source,
+                };
+                let canonical = match file.canonicalize() {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(unreadable(e)),
                 };
                 if seen.contains(&canonical) {
                     continue;
                 }
-                let Ok(metadata) = std::fs::metadata(&canonical) else {
-                    continue;
-                };
+                let metadata = std::fs::metadata(&canonical).map_err(unreadable)?;
                 if metadata.len() > *budget {
                     return Err(SshConfigError::TooLarge {
                         path: origin.display().to_string(),
@@ -385,9 +394,7 @@ fn expand_includes(
                     });
                 }
                 *budget -= metadata.len();
-                let Ok(bytes) = std::fs::read(&canonical) else {
-                    continue;
-                };
+                let bytes = std::fs::read(&canonical).map_err(unreadable)?;
                 let included = String::from_utf8_lossy(&bytes);
                 seen.push(canonical.clone());
                 let expanded =
@@ -484,6 +491,7 @@ impl SshConfig {
                         "port" => Keyword::Port,
                         "identityfile" => Keyword::IdentityFile,
                         "proxyjump" => Keyword::ProxyJump,
+                        "proxycommand" => Keyword::ProxyCommand,
                         "localforward" => Keyword::LocalForward,
                         "dynamicforward" => Keyword::DynamicForward,
                         "remoteforward" => Keyword::RemoteForward,
@@ -494,8 +502,10 @@ impl SshConfig {
                         // ProxyJump だけは、カンマ区切りの途中に空白がない1つの値として扱う。
                         let value = if keyword == Keyword::ProxyJump {
                             args.join("")
-                        } else if matches!(keyword, Keyword::LocalForward | Keyword::RemoteForward)
-                        {
+                        } else if matches!(
+                            keyword,
+                            Keyword::LocalForward | Keyword::RemoteForward | Keyword::ProxyCommand
+                        ) {
                             args.join(" ")
                         } else {
                             value.clone()
@@ -554,7 +564,8 @@ impl SshConfig {
         let mut hostname: Option<String> = None;
         let mut user: Option<String> = None;
         let mut port: Option<u16> = None;
-        let mut proxy_jump: Option<Vec<JumpSpec>> = None;
+        // 最初に書かれた経由先の指定（ProxyJump / ProxyCommand）が有効。従えないものは理由を残す。
+        let mut proxy: Option<Result<Vec<JumpSpec>, String>> = None;
         let mut identity_files = Vec::new();
         let mut local_forwards = Vec::new();
         let mut dynamic_forwards = Vec::new();
@@ -568,8 +579,7 @@ impl SshConfig {
             for (keyword, value) in &block.options {
                 match keyword {
                     Keyword::HostName => {
-                        hostname
-                            .get_or_insert_with(|| value.replace("%h", host).replace("%%", "%"));
+                        hostname.get_or_insert_with(|| expand_hostname_tokens(value, host));
                     }
                     Keyword::User => {
                         user.get_or_insert_with(|| value.clone());
@@ -591,8 +601,19 @@ impl SshConfig {
                         }
                     }
                     Keyword::ProxyJump => {
-                        if proxy_jump.is_none() {
-                            proxy_jump = parse_jump_list(value).ok();
+                        if proxy.is_none() {
+                            proxy = Some(parse_jump_list(value).map_err(|e| e.to_string()));
+                        }
+                    }
+                    Keyword::ProxyCommand => {
+                        if proxy.is_none() {
+                            proxy = Some(if value.trim().eq_ignore_ascii_case("none") {
+                                Ok(Vec::new())
+                            } else {
+                                Err(format!(
+                                    "{host} の ProxyCommand には対応していません（ProxyJump を使うか、接続ダイアログで踏み台を指定してください）"
+                                ))
+                            });
                         }
                     }
                 }
@@ -603,7 +624,8 @@ impl SshConfig {
             user,
             port,
             identity_files,
-            proxy_jump: proxy_jump.unwrap_or_default(),
+            proxy_error: proxy.as_ref().and_then(|p| p.as_ref().err().cloned()),
+            proxy_jump: proxy.and_then(Result::ok).unwrap_or_default(),
             local_forwards,
             dynamic_forwards,
             remote_forwards,
@@ -628,6 +650,27 @@ impl SshConfig {
         }
         aliases
     }
+}
+
+/// `HostName` の `%h`（入力したホスト名）と `%%`（`%` そのもの）を展開する。
+/// 左から1回だけ読むので、`%%h` は文字列の `%h` になる。
+fn expand_hostname_tokens(value: &str, host: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('%', Some('h')) => {
+                chars.next();
+                out.push_str(host);
+            }
+            ('%', Some('%')) => {
+                chars.next();
+                out.push('%');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// 接続ダイアログで指定された接続先。
@@ -698,6 +741,10 @@ pub fn resolve_target(
 
     // ダイアログで踏み台を指定していれば、それを優先する（`none` で設定ファイルの踏み台を無効にできる）。
     let jumps = if request.jump_hosts.trim().is_empty() {
+        // 設定ファイルの経由先に従えないなら、直接はつながない（踏み台を黙って迂回しない）。
+        if let Some(reason) = resolved.proxy_error {
+            return Err(SshConfigError::InvalidJump(reason));
+        }
         resolved.proxy_jump
     } else {
         parse_jump_list(&request.jump_hosts)?
@@ -866,6 +913,7 @@ mod tests {
                 port: None,
                 identity_files: vec![],
                 proxy_jump: vec![],
+                proxy_error: None,
                 local_forwards: vec![],
                 dynamic_forwards: vec![],
                 remote_forwards: vec![],
@@ -993,13 +1041,53 @@ mod tests {
 
     #[test]
     fn invalid_values_are_skipped_not_fatal() {
-        let c =
-            cfg("Host a\n  Port notanumber\n  Port 99999\n  Port 22\n  ProxyJump :::\n  User ok\n");
+        let c = cfg("Host a\n  Port notanumber\n  Port 99999\n  Port 22\n  User ok\n");
         let r = c.resolve("a");
         // 不正なポートは無視され、次の有効な値が使われる。
         assert_eq!(r.port, Some(22));
         assert_eq!(r.user.as_deref(), Some("ok"));
         assert!(r.proxy_jump.is_empty());
+    }
+
+    #[test]
+    fn a_proxy_that_cannot_be_honoured_is_an_error_not_a_direct_connection() {
+        // 踏み台を経由するはずの接続を、黙って直接つながない。
+        for config in [
+            "Host a\n  User u\n  ProxyJump :::\n",
+            "Host a\n  User u\n  ProxyJump ssh://bastion\n",
+            "Host a\n  User u\n  ProxyCommand ssh -W %h:%p bastion\n",
+            // 先に書かれた（不正な）指定が有効。あとの正しい指定で救済しない。
+            "Host a\n  User u\n  ProxyJump :::\n  ProxyJump gate\n",
+        ] {
+            let err = resolve_target(&cfg(config), &request("a", 22, "", "")).unwrap_err();
+            assert!(matches!(err, SshConfigError::InvalidJump(_)), "{config}");
+        }
+        // ダイアログで踏み台を明示すれば、設定ファイルの指定は使わないので接続できる。
+        let c = cfg("Host a\n  User u\n  ProxyCommand ssh -W %h:%p bastion\n");
+        assert!(resolve_target(&c, &request("a", 22, "", "none")).is_ok());
+        assert!(resolve_target(&c, &request("a", 22, "", "gate")).is_ok());
+        // `ProxyCommand none` と、先に書かれた有効な ProxyJump は、そのまま使える。
+        let c = cfg("Host a\n  User u\n  ProxyCommand none\n");
+        assert!(
+            resolve_target(&c, &request("a", 22, "", ""))
+                .unwrap()
+                .jumps
+                .is_empty()
+        );
+        let c = cfg("Host a\n  User u\n  ProxyJump gate\n  ProxyCommand nc %h %p\n");
+        assert_eq!(
+            resolve_target(&c, &request("a", 22, "", ""))
+                .unwrap()
+                .jumps
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn percent_tokens_in_hostname_are_expanded_in_one_pass() {
+        let c = cfg("Host web\n  HostName %%h-%h.example.com\n");
+        assert_eq!(c.resolve("web").hostname, "%h-web.example.com");
     }
 
     #[test]
@@ -1097,6 +1185,19 @@ mod tests {
         .unwrap();
         let c = SshConfig::load(&dir.join("config"), None).unwrap();
         assert_eq!(c.resolve("a").user.as_deref(), Some("u"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_include_that_exists_but_cannot_be_read_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unreadable");
+        std::fs::write(dir.join("jump"), "Host a\n  ProxyJump gate\n").unwrap();
+        std::fs::set_permissions(dir.join("jump"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(dir.join("config"), "Include jump\nHost a\n  User u\n").unwrap();
+        // 読めなかった分を抜いた設定で接続しない（踏み台の指定が欠けるおそれがある）。
+        let err = SshConfig::load(&dir.join("config"), None).unwrap_err();
+        assert!(matches!(err, SshConfigError::Io { .. }), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
