@@ -10,6 +10,7 @@ mod log;
 #[cfg(test)]
 mod mock;
 mod newline;
+mod outbox;
 mod serial;
 mod ssh;
 pub mod telnet;

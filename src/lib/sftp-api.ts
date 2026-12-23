@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
 
 /** SFTP の一覧の1件（Rust の `RemoteEntry`）。 */
 export interface RemoteEntry {
@@ -85,9 +84,8 @@ export const onFilesDropped = (
     if (event.payload.type === "drop") cb(event.payload.paths);
   });
 
-/** アップロードするファイルを選ぶ。キャンセルなら空。 */
-export async function pickUploadFiles(): Promise<string[]> {
-  const picked = await open({ multiple: true, directory: false });
-  if (picked === null) return [];
-  return Array.isArray(picked) ? picked : [picked];
-}
+/**
+ * アップロードするファイルを、バックエンドのファイルダイアログで選ぶ。キャンセルなら空。
+ * アップロードできるのは、ここで選んだパスと、ウィンドウへドロップしたパスだけ。
+ */
+export const pickUploadFiles = () => invoke<string[]>("sftp_pick_uploads");

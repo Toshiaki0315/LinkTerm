@@ -744,6 +744,14 @@ describe("自動ログイン（Telnet / シリアル）", () => {
     expect(telnet().success).toBe(true);
     expect(telnet({ loginScript: "login: => admin" }).success).toBe(true);
     expect(telnet({ loginScript: "書式が違う行" }).success).toBe(false);
+    // パスワードを直接書いたスクリプトは受け付けない（スクリプトは平文で保存されるため）。
+    const literal = telnet({
+      loginScript: "login: => admin\nPassword: => hunter2",
+    });
+    expect(literal.success).toBe(false);
+    expect(JSON.stringify(literal.error?.issues)).toContain(
+      "2行目: パスワードは直接書かず、{password} と書いてください",
+    );
   });
 
   it("{password} を使うスクリプトには、ログイン用パスワードが要る", () => {

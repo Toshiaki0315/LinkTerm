@@ -171,6 +171,25 @@ export const resizeSession = (id: string, cols: number, rows: number) =>
 export const closeSession = (id: string) =>
   invoke<void>("terminal_close", { id });
 
+export interface ForgetPasswordTarget {
+  host: string;
+  port: number;
+  username: string;
+  useSshConfig: boolean;
+}
+
+/**
+ * この接続先の、Keychain に保存したパスワードを消す。消したアカウント名（`user@host:port`）を返す。
+ * 保存していなくてもエラーにはならない。
+ */
+export const forgetSshPassword = (req: ForgetPasswordTarget) =>
+  invoke<string>("forget_ssh_password", { req });
+
+/** 操作は成功したが、知らせておくことがある（Keychain に保存できなかった、など）。 */
+export const onAppNotice = (
+  cb: (message: string) => void,
+): Promise<UnlistenFn> => listen<string>("app-notice", (e) => cb(e.payload));
+
 export const startSessionLog = (id: string, config: LogConfig) =>
   invoke<void>("start_session_log", { id, config });
 
@@ -179,6 +198,13 @@ export const stopSessionLog = (id: string) =>
 
 export const defaultLogPath = (title: string) =>
   invoke<string>("default_log_path", { title });
+
+/**
+ * ログの保存先を、バックエンドの保存ダイアログで選ぶ（キャンセルなら null）。
+ * ログを書けるのは、`defaultLogPath` が返したパスか、ここで選んだパスだけ。
+ */
+export const pickLogPath = (defaultName: string) =>
+  invoke<string | null>("pick_log_path", { defaultName });
 
 export const listSerialPorts = () => invoke<string[]>("list_serial_ports");
 
@@ -357,6 +383,8 @@ export const setDisplayMode = (id: string, mode: DisplayMode) =>
 export interface ImportReport {
   added: number;
   skipped: number;
+  /** 加えたもののうち、エージェント転送・リモートフォワードを外した件数。 */
+  restricted: number;
 }
 
 /**

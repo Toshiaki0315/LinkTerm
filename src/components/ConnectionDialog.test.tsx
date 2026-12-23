@@ -22,6 +22,68 @@ function setup(
 }
 
 describe("ConnectionDialog", () => {
+  it("SSH: Keychain の保存済みパスワードを、入力中の接続先について削除できる", async () => {
+    const onForgetPassword = vi.fn().mockResolvedValue("alice@example.com:22");
+    const user = userEvent.setup();
+    render(
+      <ConnectionDialog
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+        onForgetPassword={onForgetPassword}
+        loadSerialPorts={vi.fn().mockResolvedValue([])}
+      />,
+    );
+    await user.selectOptions(screen.getByLabelText("接続種別"), "ssh");
+    // パスワードを直接入れる方式では、削除のボタンは出さない。
+    expect(
+      screen.queryByRole("button", { name: "保存済みパスワードを削除" }),
+    ).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("認証方式"), "keychain");
+    const forget = screen.getByRole("button", {
+      name: "保存済みパスワードを削除",
+    });
+    // 接続先が決まるまでは押せない。
+    expect(forget).toBeDisabled();
+    await user.type(screen.getByLabelText("ホスト"), "example.com");
+    await user.type(screen.getByLabelText("ユーザー名"), "alice");
+    await user.click(forget);
+    expect(onForgetPassword).toHaveBeenCalledWith({
+      host: "example.com",
+      port: 22,
+      username: "alice",
+      useSshConfig: true,
+    });
+    expect(
+      await screen.findByText(
+        "alice@example.com:22 のパスワードを Keychain から削除しました",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("SSH: Keychain から削除できなければ、理由を表示する", async () => {
+    const onForgetPassword = vi.fn().mockRejectedValue("Keychain を開けません");
+    const user = userEvent.setup();
+    render(
+      <ConnectionDialog
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+        onForgetPassword={onForgetPassword}
+        loadSerialPorts={vi.fn().mockResolvedValue([])}
+      />,
+    );
+    await user.selectOptions(screen.getByLabelText("接続種別"), "ssh");
+    await user.selectOptions(screen.getByLabelText("認証方式"), "keychain");
+    await user.type(screen.getByLabelText("ホスト"), "example.com");
+    await user.click(
+      screen.getByRole("button", { name: "保存済みパスワードを削除" }),
+    );
+    expect(
+      await screen.findByText("削除できません: Keychain を開けません"),
+    ).toBeInTheDocument();
+  });
+
   it("ローカルシェルはそのまま接続できる", async () => {
     const { user, onSubmit, onOpenChange } = setup();
     await user.click(screen.getByRole("button", { name: "接続" }));

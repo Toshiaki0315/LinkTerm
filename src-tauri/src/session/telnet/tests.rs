@@ -251,3 +251,33 @@ async fn echo_state_follows_will_and_wont_echo() {
     .await
     .expect("ECHO の ON/OFF が反映されない");
 }
+
+#[tokio::test]
+async fn a_peer_that_stops_reading_does_not_block_receiving_or_closing() {
+    let (l, port) = listener().await;
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = l.accept().await.unwrap();
+        // 何も読まない。しばらくしてから、こちらからは送る。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sock.write_all(b"ready").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let mut s = TelnetSession::connect(config(port)).await.unwrap();
+    // 相手が受け取らない量（約 25MB）を送っても、書き込みは返る。
+    let chunk = vec![b'x'; 64 * 1024];
+    timeout(Duration::from_secs(5), async {
+        for _ in 0..400 {
+            s.write(&chunk).await.unwrap();
+        }
+    })
+    .await
+    .expect("送信が詰まると、書き込みが返らない");
+    // 送信が詰まっていても、受信は届く。
+    read_until(&mut s, b"ready").await;
+    // 閉じることもできる。
+    timeout(Duration::from_secs(2), s.close())
+        .await
+        .expect("送信が詰まると、閉じられない")
+        .unwrap();
+    server.abort();
+}

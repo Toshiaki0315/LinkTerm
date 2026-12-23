@@ -16,6 +16,8 @@ use crate::session::{HostKeyApprover, InMemoryKnownHosts, KnownHostsStore};
 
 #[derive(Default)]
 struct ServerState {
+    /// 以降のデータを処理しない（受け取るのをやめたサーバーの再現）。
+    stalled: std::sync::atomic::AtomicBool,
     window: Mutex<Option<(u32, u32)>>,
     pty_requested: Mutex<bool>,
     /// 受けた direct-tcpip（踏み台としての転送）要求 `(host, port)`。
@@ -304,6 +306,16 @@ impl server::Handler for MockServer {
     ) -> Result<(), Self::Error> {
         if self.state.forwarded.lock().unwrap().contains(&channel) {
             // 転送チャネルのデータは、チャネルのストリーム側が処理する。
+            return Ok(());
+        }
+        if self.state.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+            // 受け取るのをやめたサーバー（以降、何も処理しない）。
+            std::future::pending::<()>().await;
+        }
+        if data == b"stall" {
+            self.state
+                .stalled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
         }
         if data == b"drop" {
@@ -1659,4 +1671,36 @@ async fn agent_channels_are_refused_when_forwarding_was_not_requested() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(h.state.agent_reply.lock().unwrap().is_none());
     s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_stops_reading_does_not_block_writing_or_closing() {
+    let h = start_server(None).await;
+    let mut s = SshSession::connect(
+        config(h.port, password("secret")),
+        Arc::new(InMemoryKnownHosts::default()),
+        Arc::new(Approve(true)),
+    )
+    .await
+    .unwrap();
+    s.write(b"stall").await.unwrap();
+    // 相手が受け取らない量（約 25MB）を送っても、書き込みは返る。
+    let chunk = vec![b'x'; 64 * 1024];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..400 {
+            s.write(&chunk).await.unwrap();
+        }
+    })
+    .await
+    .expect("送信が詰まると、書き込みが返らない");
+    tokio::time::timeout(Duration::from_secs(2), s.close())
+        .await
+        .expect("送信が詰まると、閉じられない")
+        .unwrap();
+    // 後始末も終わる（読み取り側が終わりを受け取る）。
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(_)) = s.read().await {}
+    })
+    .await
+    .expect("送信が詰まると、セッションが終わらない");
 }

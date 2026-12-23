@@ -2,6 +2,7 @@ import { errorMessage } from "../lib/errors";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   defaultLogPath,
+  pickLogPath,
   onLogError,
   startSessionLog,
   stopSessionLog,
@@ -64,13 +65,15 @@ export function useLogControl({ sessionId, title }: Options) {
     try {
       path = await defaultLogPath(title);
     } catch (e) {
-      // 既定パスが取れなくても手入力で開始できる。
+      // 既定パスが取れなくても、保存先を選べば開始できる。
       console.error("既定のログパスを取得できません:", e);
     }
     setDialogPath(path);
   }, [title]);
 
   const closeDialog = useCallback(() => setDialogPath(null), []);
+  /** 保存先を、保存ダイアログで選ぶ（キャンセルなら null）。選んだ場所だけが、保存先にできる。 */
+  const pickPath = useCallback(() => pickLogPath(`${title}.log`), [title]);
   const clearError = useCallback(() => setError(null), []);
 
   const stop = useCallback(async () => {
@@ -101,6 +104,7 @@ export function useLogControl({ sessionId, title }: Options) {
     error,
     openDialog,
     closeDialog,
+    pickPath,
     clearError,
     start,
     stop,

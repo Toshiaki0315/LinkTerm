@@ -4,17 +4,18 @@
 //! これにより受信待ち中でも送信できる。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use russh::client::{self, Handle, Msg};
 use russh::keys::{HashAlg, PublicKey, load_secret_key};
-use russh::{Channel, ChannelMsg, Disconnect, keys::PublicKeyOrCertificate};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf, Disconnect, keys::PublicKeyOrCertificate};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use super::outbox::{FLUSH_ON_CLOSE, MAX_PENDING_BYTES, overflow_error};
 use super::{
     HostKeyApprover, KnownHostsStore, SftpTransport, TerminalError, TerminalSession, TerminalSize,
     verify_host_key,
@@ -24,6 +25,8 @@ const OUTPUT_CAPACITY: usize = 64;
 const COMMAND_CAPACITY: usize = 64;
 /// 応答のないキープアライブがこの回数続いたら切断とみなす。
 const KEEPALIVE_MAX: usize = 3;
+/// 切断の後始末（チャネルを閉じる・切断を伝える）を待つ時間。相手が応答しなくても、ここで打ち切る。
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum SshAuth {
     Password(Zeroizing<String>),
@@ -266,146 +269,6 @@ pub struct SshSession {
     commands: mpsc::Sender<Command>,
     output: mpsc::Receiver<Output>,
     closed: bool,
-}
-
-fn auth_failed(context: impl std::fmt::Display, e: impl std::fmt::Display) -> TerminalError {
-    TerminalError::AuthenticationFailed(format!("{context}: {e}"))
-}
-
-async fn authenticate(
-    handle: &mut Handle<ClientHandler>,
-    user: &str,
-    auth: &SshAuth,
-) -> Result<(), TerminalError> {
-    let result = match auth {
-        SshAuth::Password(password) => handle
-            .authenticate_password(user, password.as_str())
-            .await
-            .map_err(|e| auth_failed("パスワード認証", e))?,
-        SshAuth::PrivateKey { path, passphrase } => {
-            authenticate_with_key(
-                handle,
-                user,
-                path,
-                passphrase.as_deref().map(String::as_str),
-            )
-            .await?
-        }
-        SshAuth::Agent => authenticate_with_agent(handle, user).await?,
-    };
-    if result.success() {
-        Ok(())
-    } else {
-        Err(TerminalError::AuthenticationFailed(format!(
-            "サーバーが {user} の認証を拒否しました"
-        )))
-    }
-}
-
-/// 秘密鍵ファイルで公開鍵認証する。
-async fn authenticate_with_key(
-    handle: &mut Handle<ClientHandler>,
-    user: &str,
-    path: &std::path::Path,
-    passphrase: Option<&str>,
-) -> Result<client::AuthResult, TerminalError> {
-    let key = load_secret_key(path, passphrase)
-        .map_err(|e| auth_failed(format!("秘密鍵 {} の読み込み", path.display()), e))?;
-    let hash = handle
-        .best_supported_rsa_hash()
-        .await
-        .map_err(|e| auth_failed("RSAハッシュの選択", e))?
-        .flatten();
-    handle
-        .authenticate_publickey(
-            user,
-            russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-        )
-        .await
-        .map_err(|e| auth_failed("公開鍵認証", e))
-}
-
-/// 踏み台を認証する。SSH Agent → 設定の鍵 → 目的のホストと同じ鍵、の順に試す。
-///
-/// 目的のホストのパスワードは、踏み台には使わない（別のホストへ漏らさないため）。
-async fn authenticate_jump(
-    handle: &mut Handle<ClientHandler>,
-    hop: &JumpHost,
-    target_auth: &SshAuth,
-) -> Result<(), TerminalError> {
-    let mut tried: Vec<String> = Vec::new();
-    // Agent が無い・鍵がない場合は、黙って次の方法へ進む。
-    match authenticate_with_agent(handle, &hop.username).await {
-        Ok(result) if result.success() => return Ok(()),
-        Ok(_) => tried.push("SSH Agent".into()),
-        Err(_) => {}
-    }
-    let mut candidates: Vec<(&std::path::Path, Option<&str>)> = hop
-        .identity_files
-        .iter()
-        .map(|p| (p.as_path(), None))
-        .collect();
-    if let SshAuth::PrivateKey { path, passphrase } = target_auth {
-        candidates.push((path.as_path(), passphrase.as_deref().map(String::as_str)));
-    }
-    for (path, passphrase) in candidates {
-        if !path.exists() {
-            continue;
-        }
-        match authenticate_with_key(handle, &hop.username, path, passphrase).await {
-            Ok(result) if result.success() => return Ok(()),
-            Ok(_) => tried.push(path.display().to_string()),
-            // 読み込めない鍵（パスフレーズつき等）は飛ばす。
-            Err(_) => tried.push(format!("{}（読み込めません）", path.display())),
-        }
-    }
-    let tried = if tried.is_empty() {
-        "使える鍵がありません".to_owned()
-    } else {
-        tried.join(", ")
-    };
-    Err(TerminalError::AuthenticationFailed(format!(
-        "踏み台 {}:{} の認証に失敗しました（試した方法: {tried}）",
-        hop.host, hop.port
-    )))
-}
-
-async fn authenticate_with_agent(
-    handle: &mut Handle<ClientHandler>,
-    user: &str,
-) -> Result<client::AuthResult, TerminalError> {
-    let mut agent = russh::keys::agent::client::AgentClient::connect_env()
-        .await
-        .map_err(|e| auth_failed("SSH Agentへの接続", e))?;
-    let identities = agent
-        .request_identities()
-        .await
-        .map_err(|e| auth_failed("SSH Agentの鍵一覧の取得", e))?;
-    let mut last = None;
-    for identity in identities {
-        let Some(key) = agent_public_key(&identity) else {
-            continue;
-        };
-        let result = handle
-            .authenticate_publickey_with(user, key, None, &mut agent)
-            .await
-            .map_err(|e| auth_failed("SSH Agentによる認証", e))?;
-        let success = result.success();
-        last = Some(result);
-        if success {
-            break;
-        }
-    }
-    last.ok_or_else(|| {
-        TerminalError::AuthenticationFailed("SSH Agentに利用可能な鍵がありません".into())
-    })
-}
-
-fn agent_public_key(identity: &russh::keys::agent::AgentIdentity) -> Option<PublicKey> {
-    match identity {
-        russh::keys::agent::AgentIdentity::PublicKey { key, .. } => Some(key.clone()),
-        _ => None,
-    }
 }
 
 /// 接続する1段。
@@ -652,165 +515,6 @@ impl SshSession {
     }
 }
 
-/// ローカルポートフォワードの待ち受けを始める。全部の待ち受けに成功しなければエラー。
-async fn start_forwards(
-    handle: &Arc<Handle<ClientHandler>>,
-    forwards: &[LocalForward],
-    dynamic_ports: &[u16],
-) -> Result<(Vec<tokio::task::JoinHandle<()>>, Vec<std::net::SocketAddr>), TerminalError> {
-    let wanted = forwards
-        .iter()
-        .map(|f| (f.bind_port, ForwardKind::Fixed(f.clone())))
-        .chain(dynamic_ports.iter().map(|p| (*p, ForwardKind::Socks)));
-    let mut listeners = Vec::new();
-    for (bind_port, kind) in wanted {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
-            .await
-            .map_err(|e| {
-                TerminalError::ConnectionFailed(format!(
-                    "ポートフォワード 127.0.0.1:{bind_port} を待ち受けできません: {e}"
-                ))
-            })?;
-        listeners.push((listener, kind));
-    }
-    let mut tasks = Vec::new();
-    let mut addrs = Vec::new();
-    for (listener, kind) in listeners {
-        addrs.push(
-            listener
-                .local_addr()
-                .map_err(|e| TerminalError::io("ポートフォワードの待ち受けアドレスの取得", e))?,
-        );
-        tasks.push(tokio::spawn(forward_accept_loop(
-            listener,
-            kind,
-            handle.clone(),
-        )));
-    }
-    Ok((tasks, addrs))
-}
-
-/// リモートフォワードをサーバーに要求し、中継先を登録する。サーバーが拒否したらエラー。
-/// 戻り値は、サーバー側で実際に待ち受けているポート（設定の順）。
-async fn start_remote_forwards(
-    handle: &Handle<ClientHandler>,
-    forwards: &[RemoteForward],
-    table: &RemoteTable,
-) -> Result<Vec<u16>, TerminalError> {
-    // 1つでも不正な指定があれば、サーバーへは何も要求しない。
-    let addresses = forwards
-        .iter()
-        .map(|f| remote_bind_address(f.bind_address.as_deref()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut ports = Vec::new();
-    for (forward, address) in forwards.iter().zip(addresses) {
-        let granted = handle
-            .tcpip_forward(address, u32::from(forward.bind_port))
-            .await
-            .map_err(|e| {
-                TerminalError::ConnectionFailed(format!(
-                    "サーバーがリモートフォワード（ポート {}）を許可しませんでした: {e}",
-                    forward.bind_port
-                ))
-            })?;
-        // ポート 0 を指定したときは、サーバーが割り当てたポートが返る。
-        let actual = if forward.bind_port == 0 {
-            granted
-        } else {
-            u32::from(forward.bind_port)
-        };
-        if let Ok(mut t) = table.lock() {
-            t.insert(actual, (forward.dest_host.clone(), forward.dest_port));
-        }
-        ports.push(u16::try_from(actual).unwrap_or(forward.bind_port));
-    }
-    Ok(ports)
-}
-
-/// 待ち受けの種類。
-#[derive(Clone)]
-enum ForwardKind {
-    /// 決まった転送先へ中継する（`-L`）。
-    Fixed(LocalForward),
-    /// SOCKS5 で要求された転送先へ中継する（`-D`）。
-    Socks,
-}
-
-/// SOCKS5 のあいさつを待つ最長時間（応答しないクライアントで資源を占有されないように）。
-const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 接続を受け付け、1接続ごとにSSHのdirect-tcpipチャネルへ中継する。
-/// このタスクが止まると、`JoinSet` の破棄で中継中の接続もまとめて止まる。
-async fn forward_accept_loop(
-    listener: tokio::net::TcpListener,
-    kind: ForwardKind,
-    handle: Arc<Handle<ClientHandler>>,
-) {
-    let mut connections = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((socket, peer)) = accepted else { break };
-                connections.spawn(relay_connection(
-                    socket,
-                    peer.port(),
-                    kind.clone(),
-                    handle.clone(),
-                ));
-            }
-            // 終わった接続のタスクを回収する。
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
-        }
-    }
-}
-
-/// 1接続分の中継。転送先に繋がらなければ、この接続だけを閉じる。
-async fn relay_connection(
-    mut socket: tokio::net::TcpStream,
-    peer_port: u16,
-    kind: ForwardKind,
-    handle: Arc<Handle<ClientHandler>>,
-) {
-    let (host, port, socks) = match kind {
-        ForwardKind::Fixed(f) => (f.dest_host, f.dest_port, false),
-        ForwardKind::Socks => {
-            let request =
-                tokio::time::timeout(SOCKS_HANDSHAKE_TIMEOUT, socks::accept_request(&mut socket))
-                    .await;
-            match request {
-                Ok(Ok((host, port))) => (host, port, true),
-                _ => return,
-            }
-        }
-    };
-    let opened = handle
-        .channel_open_direct_tcpip(
-            host.as_str(),
-            u32::from(port),
-            "127.0.0.1",
-            u32::from(peer_port),
-        )
-        .await;
-    let channel = match opened {
-        Ok(channel) => channel,
-        Err(_) => {
-            if socks {
-                let _ = socks::send_reply(&mut socket, socks::Reply::ConnectionRefused).await;
-            }
-            return;
-        }
-    };
-    if socks
-        && socks::send_reply(&mut socket, socks::Reply::Succeeded)
-            .await
-            .is_err()
-    {
-        return;
-    }
-    let mut stream = channel.into_stream();
-    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
-}
-
 /// チャネルの入出力を仲介する。
 ///
 /// 正常終了（リモートの `Close`、またはこちらからの終了要求）では `output` を閉じるだけにし、
@@ -821,27 +525,30 @@ async fn pump(
     jumps: Vec<Handle<ClientHandler>>,
     // ポートフォワードの待ち受け。セッションの終了とともに止める。
     forwarders: Vec<tokio::task::JoinHandle<()>>,
-    mut channel: Channel<Msg>,
+    channel: Channel<Msg>,
     mut commands: mpsc::Receiver<Command>,
     output: mpsc::Sender<Output>,
 ) {
+    // 送信は、別のタスクで行う。相手が受け取らず送信が止まっても、受信と「閉じる」を処理し続ける
+    // （受信を止めると、相手もこちらの受信待ちで止まり、互いに待ち続けることがある）。
+    let (mut reader, writer) = channel.split();
+    let (outgoing, jobs) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let mut sender = tokio::spawn(send_queued(writer, jobs, queued.clone()));
+    let mut sender_result = None;
     let failure: Option<TerminalError> = loop {
         tokio::select! {
             cmd = commands.recv() => match cmd {
                 Some(Command::Data(data)) => {
-                    if let Err(e) = channel.data(&data[..]).await {
-                        break Some(TerminalError::Disconnected(format!("SSH送信に失敗しました: {e}")));
+                    // 送信待ちが増え続けるなら、相手は受け取っていない。メモリを使い切る前に切る。
+                    if queued.fetch_add(data.len(), Ordering::Relaxed) + data.len() > MAX_PENDING_BYTES {
+                        break Some(overflow_error(MAX_PENDING_BYTES));
                     }
+                    // 送信タスクが終わっていれば、その結果を下の分岐が受け取る。
+                    let _ = outgoing.send(Outgoing::Data(data));
                 }
                 Some(Command::Resize(size)) => {
-                    if let Err(e) = channel
-                        .window_change(size.cols.into(), size.rows.into(), 0, 0)
-                        .await
-                    {
-                        break Some(TerminalError::Disconnected(format!(
-                            "SSHのリサイズ通知に失敗しました: {e}"
-                        )));
-                    }
+                    let _ = outgoing.send(Outgoing::Resize(size));
                 }
                 Some(Command::OpenSftp(reply)) => {
                     // 開くのに時間がかかっても、端末の入出力を止めないよう別タスクで行う。
@@ -852,7 +559,7 @@ async fn pump(
                 }
                 Some(Command::Close) | None => break None,
             },
-            msg = channel.wait() => match msg {
+            msg = reader.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if output.send(Ok(data.to_vec())).await.is_err() {
                         break None;
@@ -865,6 +572,15 @@ async fn pump(
                 )),
                 Some(_) => {}
             },
+            // 送信タスクが終わるのは、送信に失敗したときだけ（送る側を閉じるのは、このあと）。
+            done = &mut sender => {
+                let error = match &done {
+                    Ok((_, Some(e))) => TerminalError::Disconnected(e.clone()),
+                    _ => TerminalError::Disconnected("SSH送信が中断されました".into()),
+                };
+                sender_result = Some(done);
+                break Some(error);
+            }
         }
     };
     if let Some(e) = failure {
@@ -874,11 +590,60 @@ async fn pump(
     for forwarder in &forwarders {
         forwarder.abort();
     }
-    let _ = channel.close().await;
-    let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
-    for jump in jumps.iter().rev() {
-        let _ = jump.disconnect(Disconnect::ByApplication, "", "en").await;
+    // 送信待ちの残りを送りきってから閉じる。相手が受け取らないなら、待たずに打ち切る。
+    drop(outgoing);
+    let sender_result = match sender_result {
+        Some(done) => Some(done),
+        None => match tokio::time::timeout(FLUSH_ON_CLOSE, &mut sender).await {
+            Ok(done) => Some(done),
+            Err(_) => {
+                sender.abort();
+                None
+            }
+        },
+    };
+    // 相手が応答しなくても、後始末で止まらない。
+    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
+        if let Some(Ok((writer, _))) = sender_result {
+            let _ = writer.close().await;
+        }
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+        for jump in jumps.iter().rev() {
+            let _ = jump.disconnect(Disconnect::ByApplication, "", "en").await;
+        }
+    })
+    .await;
+}
+
+/// 送信タスクへ渡す仕事。順番どおりに送る。
+enum Outgoing {
+    Data(Vec<u8>),
+    Resize(TerminalSize),
+}
+
+/// 送信待ちを、順に送る。失敗したら、そこでやめて理由を返す。チャネルの送信側は、閉じるために返す。
+async fn send_queued(
+    writer: ChannelWriteHalf<Msg>,
+    mut jobs: mpsc::UnboundedReceiver<Outgoing>,
+    queued: Arc<AtomicUsize>,
+) -> (ChannelWriteHalf<Msg>, Option<String>) {
+    while let Some(job) = jobs.recv().await {
+        let result = match job {
+            Outgoing::Data(data) => {
+                let sent = writer.data(&data[..]).await;
+                queued.fetch_sub(data.len(), Ordering::Relaxed);
+                sent.map_err(|e| format!("SSH送信に失敗しました: {e}"))
+            }
+            Outgoing::Resize(size) => writer
+                .window_change(size.cols.into(), size.rows.into(), 0, 0)
+                .await
+                .map_err(|e| format!("SSHのリサイズ通知に失敗しました: {e}")),
+        };
+        if let Err(e) = result {
+            return (writer, Some(e));
+        }
     }
+    (writer, None)
 }
 
 #[async_trait]
@@ -929,7 +694,12 @@ impl TerminalSession for SshSession {
     }
 }
 
+mod auth;
+mod forward;
 mod socks;
+
+use auth::{authenticate, authenticate_jump};
+use forward::{start_forwards, start_remote_forwards};
 
 #[cfg(test)]
 mod tests;

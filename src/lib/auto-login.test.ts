@@ -3,6 +3,7 @@ import {
   LoginRunner,
   MAX_LOGIN_STEPS,
   parseLoginScript,
+  literalPasswordLine,
   scriptUsesPassword,
   stripTerminalControls,
   TerminalTextFilter,
@@ -57,6 +58,25 @@ describe("scriptUsesPassword", () => {
     expect(scriptUsesPassword("Password: => {password}")).toBe(true);
     expect(scriptUsesPassword("login: => admin")).toBe(false);
     expect(scriptUsesPassword("不正な行")).toBe(false);
+  });
+});
+
+describe("literalPasswordLine", () => {
+  it("パスワードを聞かれて、{password} ではない文字列を送る行の番号を返す", () => {
+    expect(literalPasswordLine("login: => admin\nPassword: => hunter2")).toBe(
+      2,
+    );
+    expect(literalPasswordLine("# c\n\nEnter passphrase => s3cret")).toBe(3);
+    expect(literalPasswordLine("パスワード： => himitsu")).toBe(1);
+    expect(literalPasswordLine("PASSCODE: => 1234")).toBe(1);
+    expect(literalPasswordLine("enable secret: => abc")).toBe(1);
+  });
+
+  it("{password} を使う行、何も送らない行、パスワードを聞かれていない行は、対象外", () => {
+    expect(literalPasswordLine("Password: => {password}")).toBeNull();
+    expect(literalPasswordLine("Password: =>")).toBeNull();
+    expect(literalPasswordLine("login: => admin\n=> enable")).toBeNull();
+    expect(literalPasswordLine("書式が違う行")).toBeNull();
   });
 });
 

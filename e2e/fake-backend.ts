@@ -242,7 +242,7 @@ function handle(cmd: string, args: Args): unknown {
         ];
         added += 1;
       }
-      return { added, skipped: incoming.length - added };
+      return { added, skipped: incoming.length - added, restricted: 0 };
     }
     case "delete_profile":
       e2e.profiles = e2e.profiles.filter((p) => p.id !== args.id);
@@ -330,11 +330,12 @@ function handle(cmd: string, args: Args): unknown {
     }
     case "sftp_cancel":
       return true;
-    // プラグイン
-    case "plugin:dialog|open":
+    // ファイルを選ぶダイアログは、バックエンドが開く（画面はパスを決められない）。
+    case "sftp_pick_uploads":
       return e2e.pickedFiles;
-    case "plugin:dialog|save":
+    case "pick_log_path":
       return e2e.savePath;
+    // プラグイン
     case "plugin:clipboard-manager|write_text":
       e2e.clipboard = String(args.text ?? "");
       return null;

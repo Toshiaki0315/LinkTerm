@@ -35,10 +35,15 @@ describe("exportProfilesToFile", () => {
 
 describe("importProfilesFromFile", () => {
   it("取り込んだ結果を返す（画面はパスを渡さない）", async () => {
-    api.importProfilesDialog.mockResolvedValue({ added: 2, skipped: 1 });
+    api.importProfilesDialog.mockResolvedValue({
+      added: 2,
+      skipped: 1,
+      restricted: 0,
+    });
     await expect(importProfilesFromFile()).resolves.toEqual({
       added: 2,
       skipped: 1,
+      restricted: 0,
     });
     expect(api.importProfilesDialog).toHaveBeenCalledWith();
   });
@@ -51,16 +56,20 @@ describe("importProfilesFromFile", () => {
 
 describe("describeImport", () => {
   it("加えた件数と、加えなかった件数を知らせる", () => {
-    expect(describeImport({ added: 2, skipped: 1 })).toBe(
+    expect(describeImport({ added: 2, skipped: 1, restricted: 0 })).toBe(
       "2件を取り込みました（同じ内容の1件は取り込みませんでした）",
     );
-    expect(describeImport({ added: 3, skipped: 0 })).toBe(
+    expect(describeImport({ added: 3, skipped: 0, restricted: 0 })).toBe(
       "3件を取り込みました",
     );
-    expect(describeImport({ added: 0, skipped: 2 })).toBe(
+    expect(describeImport({ added: 0, skipped: 2, restricted: 0 })).toBe(
       "取り込む接続はありませんでした（同じ内容の2件はすでにあります）",
     );
-    expect(describeImport({ added: 0, skipped: 0 })).toBe(
+    // 外した設定があれば、何を外したかと、戻し方を添える。
+    expect(describeImport({ added: 3, skipped: 0, restricted: 2 })).toBe(
+      "3件を取り込みました。2件は、エージェント転送・リモートフォワードを外しました（必要なら、接続ダイアログで設定し直してください）",
+    );
+    expect(describeImport({ added: 0, skipped: 0, restricted: 0 })).toBe(
       "取り込む接続はありませんでした",
     );
   });

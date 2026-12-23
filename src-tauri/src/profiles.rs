@@ -146,6 +146,8 @@ pub struct ImportReport {
     pub added: usize,
     /// 同じ内容がすでにあるため、加えなかった件数。
     pub skipped: usize,
+    /// 加えたもののうち、接続先にこの Mac への足がかりを渡す設定を外した件数。
+    pub restricted: usize,
 }
 
 /// 保存済みの接続を、書き出し用の JSON にする。パスワード類は含めない。
@@ -207,6 +209,32 @@ pub(crate) fn strip_secrets(values: &mut serde_json::Value) {
         serde_json::Value::Array(items) => items.iter_mut().for_each(strip_secrets),
         _ => {}
     }
+}
+
+/// 取り込んだ接続から、接続先にこの Mac への足がかりを渡す設定を外す。外したら `true`。
+///
+/// - エージェント転送: 接続先が、この Mac の SSH Agent の鍵を使える。
+/// - リモートフォワード: 接続先が、この Mac から届く先（ローカルのサービスなど）へつなげる。
+///
+/// もらったファイルを取り込んで接続しただけで、これらが働かないようにする。必要なら、取り込んだあとで
+/// 接続ダイアログから設定し直せる。
+fn restrict_imported(values: &mut serde_json::Value) -> bool {
+    let Some(map) = values.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for (key, value) in map.iter_mut() {
+        if key.eq_ignore_ascii_case("agentForwarding") && *value != serde_json::Value::Bool(false) {
+            *value = serde_json::Value::Bool(false);
+            changed = true;
+        } else if key.eq_ignore_ascii_case("remoteForwards")
+            && !matches!(value, serde_json::Value::String(s) if s.trim().is_empty())
+        {
+            *value = serde_json::Value::String(String::new());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 表示を偽装できる文字（制御文字、文字の向きを変える書式文字）。
@@ -397,19 +425,22 @@ impl ProfileStore {
             let placement = Placement::normalized(entry.folder.as_deref(), &entry.tags)
                 .map_err(|e| invalid(format!("{number}件目: {e}")))?;
             strip_secrets(&mut values);
-            incoming.push((name, values, placement));
+            let original = values.clone();
+            let restricted = restrict_imported(&mut values);
+            incoming.push((name, values, original, restricted, placement));
         }
         let _guard = self.guard();
         let mut all = self.read()?;
         let mut report = ImportReport {
             added: 0,
             skipped: 0,
+            restricted: 0,
         };
-        for (name, values, placement) in incoming {
-            if all
-                .iter()
-                .any(|p| p.values == values && is_same_or_numbered(&p.name, &name))
-            {
+        for (name, values, original, restricted, placement) in incoming {
+            // 手元にあるもの（設定を外す前の内容でも、外したあとの内容でも）と同じなら、加えない。
+            if all.iter().any(|p| {
+                (p.values == values || p.values == original) && is_same_or_numbered(&p.name, &name)
+            }) {
                 report.skipped += 1;
                 continue;
             }
@@ -432,6 +463,7 @@ impl ProfileStore {
                 tags: placement.tags,
             });
             report.added += 1;
+            report.restricted += usize::from(restricted);
         }
         if report.added > 0 {
             self.write(&all)?;
@@ -811,7 +843,8 @@ mod tests {
             report,
             ImportReport {
                 added: 2,
-                skipped: 0
+                skipped: 0,
+                restricted: 0
             }
         );
         let got = b.list().unwrap();
@@ -838,7 +871,8 @@ mod tests {
             report,
             ImportReport {
                 added: 2,
-                skipped: 1
+                skipped: 1,
+                restricted: 0
             }
         );
         let names: Vec<String> = s.list().unwrap().into_iter().map(|p| p.name).collect();
@@ -849,9 +883,63 @@ mod tests {
             again,
             ImportReport {
                 added: 0,
-                skipped: 3
+                skipped: 3,
+                restricted: 0
             }
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_turns_off_settings_that_hand_the_server_access_to_this_machine() {
+        let (s, dir) = store("import-restrict");
+        let mut risky = ssh("evil.example.com");
+        risky["agentForwarding"] = json!(true);
+        risky["remoteForwards"] = json!("8080:127.0.0.1:5432");
+        risky["forwards"] = json!("8080:db:5432");
+        let mut also = ssh("other");
+        also["AgentForwarding"] = json!(true);
+        let plain = ssh("plain");
+        let text = sample_doc(json!([
+            {"name": "risky", "values": risky},
+            {"name": "also", "values": also},
+            {"name": "plain", "values": plain},
+        ]));
+        let report = s.import_text(&text).unwrap();
+        assert_eq!((report.added, report.skipped, report.restricted), (3, 0, 2));
+        let all = s.list().unwrap();
+        let saved = &all.iter().find(|p| p.name == "risky").unwrap().values;
+        assert_eq!(saved["agentForwarding"], json!(false));
+        assert_eq!(saved["remoteForwards"], json!(""));
+        // 自分の側で待ち受けるだけの転送は、そのまま。
+        assert_eq!(saved["forwards"], json!("8080:db:5432"));
+        let saved = &all.iter().find(|p| p.name == "also").unwrap().values;
+        assert!(
+            saved
+                .to_string()
+                .to_lowercase()
+                .matches("agentforwarding\":true")
+                .count()
+                == 0
+        );
+
+        // 同じファイルをもう一度取り込んでも、増えない。
+        let again = s.import_text(&text).unwrap();
+        assert_eq!((again.added, again.skipped, again.restricted), (0, 3, 0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_does_not_duplicate_my_own_profile_that_uses_agent_forwarding() {
+        // 自分で書き出したものを取り込み直したとき、手元の設定（エージェント転送あり）と同じなら加えない。
+        let (s, dir) = store("import-own");
+        let mut mine = ssh("h");
+        mine["agentForwarding"] = json!(true);
+        s.save(None, "mine", mine.clone()).unwrap();
+        let text = sample_doc(json!([{"name": "mine", "values": mine}]));
+        let report = s.import_text(&text).unwrap();
+        assert_eq!((report.added, report.skipped, report.restricted), (0, 1, 0));
+        assert_eq!(s.list().unwrap()[0].values["agentForwarding"], json!(true));
         let _ = std::fs::remove_dir_all(dir);
     }
 

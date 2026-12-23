@@ -1,12 +1,15 @@
 pub mod approvals;
+pub mod approved_paths;
 pub mod atomic_file;
 pub mod commands;
+pub mod dialog_commands;
 pub mod export;
 pub mod file_dialogs;
 pub mod fonts;
 pub mod highlights;
 pub mod json_file;
 pub mod keybindings;
+pub mod log_commands;
 pub mod macros;
 pub mod manager;
 pub mod menu;
@@ -21,6 +24,7 @@ pub mod sftp_commands;
 mod sftp_e2e_tests;
 pub mod snippets;
 pub mod ssh_config;
+pub mod store_commands;
 
 use tauri::Manager;
 
@@ -33,6 +37,18 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        // ウィンドウへドロップされたファイルは、利用者が選んだものとして、アップロードを許す。
+        // （画面にも同じパスが届く。ここで控えたパスだけを、`sftp_upload` が受け付ける。）
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                approve_dropped(window.app_handle(), paths);
+            }
+        })
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                approve_dropped(webview.app_handle(), paths);
+            }
+        })
         .setup(|app| {
             let state = commands::AppState::new(app.handle())?;
             app.manage(state);
@@ -43,6 +59,7 @@ pub fn run() {
             commands::start_local_shell,
             commands::start_ssh,
             commands::list_ssh_hosts,
+            commands::forget_ssh_password,
             commands::start_telnet,
             commands::start_serial,
             commands::list_serial_ports,
@@ -52,40 +69,42 @@ pub fn run() {
             commands::serial_set_control,
             commands::serial_send_break,
             commands::set_display_mode,
-            commands::default_log_path,
-            commands::start_session_log,
-            commands::stop_session_log,
+            log_commands::default_log_path,
+            log_commands::start_session_log,
+            log_commands::pick_log_path,
+            log_commands::stop_session_log,
             commands::respond_host_key,
             commands::pending_host_key_requests,
-            commands::list_profiles,
-            commands::save_profile,
-            commands::export_profiles_dialog,
-            commands::import_profiles_dialog,
-            commands::delete_profile,
+            store_commands::list_profiles,
+            store_commands::save_profile,
+            dialog_commands::export_profiles_dialog,
+            dialog_commands::import_profiles_dialog,
+            store_commands::delete_profile,
             commands::list_fonts,
-            commands::get_session_state,
-            commands::save_session_state,
+            store_commands::get_session_state,
+            store_commands::save_session_state,
             sftp_commands::sftp_list,
             sftp_commands::sftp_download,
             sftp_commands::sftp_upload,
+            sftp_commands::sftp_pick_uploads,
             sftp_commands::sftp_mkdir,
             sftp_commands::sftp_remove,
             sftp_commands::sftp_cancel,
-            commands::save_screen_text,
-            commands::update_profile,
-            commands::get_keybindings,
-            commands::save_keybindings,
-            commands::get_highlight_rules,
-            commands::save_highlight_rules,
-            commands::get_snippets,
-            commands::save_snippets,
-            commands::get_macros,
-            commands::save_macros,
-            commands::pick_macro_file,
-            commands::get_recent_connections,
-            commands::save_recent_connections,
-            commands::get_settings,
-            commands::save_settings,
+            dialog_commands::save_screen_text,
+            store_commands::update_profile,
+            store_commands::get_keybindings,
+            store_commands::save_keybindings,
+            store_commands::get_highlight_rules,
+            store_commands::save_highlight_rules,
+            store_commands::get_snippets,
+            store_commands::save_snippets,
+            store_commands::get_macros,
+            store_commands::save_macros,
+            dialog_commands::pick_macro_file,
+            store_commands::get_recent_connections,
+            store_commands::save_recent_connections,
+            store_commands::get_settings,
+            store_commands::save_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -97,6 +116,12 @@ pub fn run() {
             tauri::async_runtime::block_on(state.manager.close_all());
         }
     });
+}
+
+fn approve_dropped(app: &tauri::AppHandle, paths: &[std::path::PathBuf]) {
+    if let Some(sftp) = app.try_state::<sftp_commands::SftpState>() {
+        sftp.approve_uploads(paths.iter().cloned());
+    }
 }
 
 #[cfg(test)]
@@ -135,15 +160,17 @@ mod tests {
         assert!(!permissions.iter().any(|p| p == "clipboard-manager:default"));
     }
 
-    /// ファイルを読み書きするダイアログは、バックエンドが開く。画面（WebView）が保存ダイアログを
+    /// ファイルを読み書きするダイアログは、バックエンドが開く。画面（WebView）がファイルダイアログを
     /// 直接使える権限は付けない（選ばれたパスを、そのまま任意のコマンドへ渡せてしまうため）。
     #[test]
-    fn webview_cannot_open_the_save_dialog_directly() {
+    fn webview_cannot_open_file_dialogs_directly() {
         let text = include_str!("../capabilities/default.json");
         let json: serde_json::Value = serde_json::from_str(text).unwrap();
         let permissions = identifiers(&json);
-        assert!(!permissions.iter().any(|p| p == "dialog:allow-save"));
-        assert!(!permissions.iter().any(|p| p == "dialog:default"));
+        assert!(
+            !permissions.iter().any(|p| p.starts_with("dialog:")),
+            "{permissions:?}"
+        );
     }
 
     /// 外部で開けるのは http / https の URL だけ。`opener:default` は、`mailto:`・`tel:` や

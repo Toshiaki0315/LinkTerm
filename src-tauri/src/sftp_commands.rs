@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 
+use crate::approved_paths::ApprovedPaths;
 use crate::commands::{AppState, CommandError, CommandResult};
 use crate::sftp::{
     CancelToken, RemoteEntry, RemoteFs, SftpError, SftpFs, TreeSummary, default_download_dir,
@@ -27,9 +28,28 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 pub struct SftpState {
     sessions: Mutex<HashMap<String, Arc<SftpFs>>>,
     transfers: StdMutex<HashMap<String, CancelToken>>,
+    /// アップロードしてよいローカルのパス（利用者がダイアログで選んだ・ウィンドウへドロップしたもの）。
+    uploads: ApprovedPaths,
 }
 
 impl SftpState {
+    /// 利用者が選んだ・ドロップしたパスを、アップロードしてよいものとして控える。
+    pub fn approve_uploads(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.uploads.approve_all(paths);
+    }
+
+    /// 画面が渡したアップロード元。利用者が選んだ・ドロップしたパスでなければエラー。
+    fn upload_source(&self, local_path: &str) -> CommandResult<PathBuf> {
+        let path = PathBuf::from(local_path);
+        if self.uploads.contains(&path) {
+            Ok(path)
+        } else {
+            Err(CommandError::Invalid(format!(
+                "{local_path} は、選んだファイルではないため、アップロードできません"
+            )))
+        }
+    }
+
     /// 転送を登録する。同じ ID の転送が実行中なら、登録せずにエラー。
     fn register(&self, transfer_id: &str) -> CommandResult<CancelToken> {
         let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,6 +272,30 @@ pub struct UploadRequest {
     transfer_id: String,
 }
 
+/// アップロードするファイルを、ファイルダイアログで選ぶ。選んだパスだけが、アップロードできる。
+/// キャンセルなら空。
+#[tauri::command]
+pub async fn sftp_pick_uploads(
+    app: AppHandle,
+    sftp: State<'_, SftpState>,
+) -> CommandResult<Vec<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let dialog = app.dialog().file();
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_files())
+        .await
+        .map_err(|e| CommandError::Invalid(format!("ダイアログの処理が中断されました: {e}")))?;
+    let paths: Vec<PathBuf> = picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .collect();
+    sftp.approve_uploads(paths.iter().cloned());
+    Ok(paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect())
+}
+
 /// ローカルのファイル・フォルダーを、リモートのフォルダーへアップロードする。
 #[tauri::command]
 pub async fn sftp_upload(
@@ -260,10 +304,11 @@ pub async fn sftp_upload(
     sftp: State<'_, SftpState>,
     req: UploadRequest,
 ) -> CommandResult<TransferResult> {
+    let source = sftp.upload_source(&req.local_path)?;
+    let local = source.as_path();
     let fs = sftp.fs_for(&state, &req.session_id).await?;
     let token = sftp.register(&req.transfer_id)?;
     let mut on_progress = progress_emitter(&app, &req.transfer_id);
-    let local = std::path::Path::new(&req.local_path);
     let is_dir = local.is_dir();
     let result = if is_dir {
         upload_dir(
@@ -328,6 +373,20 @@ pub fn sftp_cancel(sftp: State<'_, SftpState>, transfer_id: String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_paths_the_user_picked_or_dropped_can_be_uploaded() {
+        let s = SftpState::default();
+        let err = s.upload_source("/Users/me/.ssh/id_ed25519").unwrap_err();
+        assert!(matches!(err, CommandError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("選んだ"), "{err}");
+        s.approve_uploads([PathBuf::from("/Users/me/report.txt")]);
+        assert_eq!(
+            s.upload_source("/Users/me/report.txt").unwrap(),
+            PathBuf::from("/Users/me/report.txt")
+        );
+        assert!(s.upload_source("/Users/me/report.txt.bak").is_err());
+    }
 
     #[test]
     fn cancel_reaches_only_registered_transfers() {

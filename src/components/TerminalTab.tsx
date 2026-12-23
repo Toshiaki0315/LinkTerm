@@ -746,6 +746,7 @@ export function TerminalTab({
           open
           onOpenChange={(open) => !open && log.closeDialog()}
           defaultPath={log.dialogPath}
+          onPickPath={log.pickPath}
           onSubmit={log.start}
         />
       )}

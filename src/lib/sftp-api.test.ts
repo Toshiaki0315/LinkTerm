@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 const listen = vi.fn();
 const onDragDropEvent = vi.fn();
-const open = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...a: unknown[]) => invoke(...a),
 }));
@@ -14,9 +13,6 @@ vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({
     onDragDropEvent: (...a: unknown[]) => onDragDropEvent(...a),
   }),
-}));
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: (...a: unknown[]) => open(...a),
 }));
 
 import {
@@ -110,13 +106,11 @@ describe("sftp-api", () => {
     expect(cb).toHaveBeenCalledWith(["/a", "/b"]);
   });
 
-  it("ファイル選択: キャンセルは空、1件・複数件を配列にそろえる", async () => {
-    open.mockResolvedValueOnce(null);
+  it("ファイル選択: バックエンドのダイアログで選ぶ（画面はダイアログを開かない）。キャンセルは空", async () => {
+    invoke.mockResolvedValueOnce([]);
     await expect(pickUploadFiles()).resolves.toEqual([]);
-    open.mockResolvedValueOnce("/one");
-    await expect(pickUploadFiles()).resolves.toEqual(["/one"]);
-    open.mockResolvedValueOnce(["/a", "/b"]);
+    invoke.mockResolvedValueOnce(["/a", "/b"]);
     await expect(pickUploadFiles()).resolves.toEqual(["/a", "/b"]);
-    expect(open).toHaveBeenCalledWith({ multiple: true, directory: false });
+    expect(invoke).toHaveBeenLastCalledWith("sftp_pick_uploads");
   });
 });

@@ -88,6 +88,7 @@ import {
   listSshHosts,
   updateProfile,
   onHostKeyRequest,
+  onAppNotice,
   onOpenSettings,
   pendingHostKeyRequests,
   respondHostKey,
@@ -417,6 +418,20 @@ function App() {
     }, 300);
     return () => clearTimeout(timer);
   }, [saveLayout, sessionPayload]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    onAppNotice(setNotice)
+      .then((un) => (disposed ? un() : (unlisten = un)))
+      .catch((e: unknown) =>
+        console.error("バックエンドからの知らせの購読に失敗しました:", e),
+      );
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     let disposed = false;

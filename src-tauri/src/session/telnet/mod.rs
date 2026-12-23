@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, tcp::OwnedWriteHalf};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use self::protocol::{Negotiator, TelnetEvent, TelnetParser, escape_iac};
+use super::outbox::{FLUSH_ON_CLOSE, Outbox};
 use super::{
     IncomingConverter, RxNewline, TerminalError, TerminalSession, TerminalSize, TxNewline,
     convert_outgoing,
@@ -104,8 +105,10 @@ async fn pump(
     let (mut reader, mut writer) = stream.into_split();
     let mut parser = TelnetParser::new();
     let mut buf = vec![0u8; READ_BUFFER_SIZE];
+    // 送るデータは、いったん溜めて、受信や指示と並行して送る（相手が受け取らなくても固まらない）。
+    let mut outbox = Outbox::new();
     loop {
-        tokio::select! {
+        let queued = tokio::select! {
             read = reader.read(&mut buf) => match read {
                 Ok(0) => break,
                 Ok(n) => {
@@ -128,46 +131,40 @@ async fn pump(
                             return;
                         }
                     }
-                    if !reply.is_empty() && write_all(&mut writer, &reply, &output).await.is_err() {
-                        break;
-                    }
+                    outbox.push(&reply)
                 }
                 Err(e) => {
                     let _ = output.send(Err(TerminalError::io("Telnet受信", e))).await;
                     break;
                 }
             },
-            cmd = commands.recv() => match cmd {
-                Some(Command::Data(data)) => {
-                    if write_all(&mut writer, &data, &output).await.is_err() {
-                        break;
-                    }
+            written = writer.write(outbox.front()), if !outbox.is_empty() => match written {
+                Ok(0) => Err(TerminalError::io("Telnet送信", std::io::ErrorKind::WriteZero.into())),
+                Ok(n) => {
+                    outbox.consume(n);
+                    Ok(())
                 }
-                Some(Command::Resize(size)) => {
-                    if let Some(naws) = negotiator.resize(size.cols, size.rows)
-                        && write_all(&mut writer, &naws, &output).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                Some(Command::Close) | None => break,
+                Err(e) => Err(TerminalError::io("Telnet送信", e)),
             },
+            cmd = commands.recv() => match cmd {
+                Some(Command::Data(data)) => outbox.push(&data),
+                Some(Command::Resize(size)) => match negotiator.resize(size.cols, size.rows) {
+                    Some(naws) => outbox.push(&naws),
+                    None => Ok(()),
+                },
+                Some(Command::Close) | None => {
+                    outbox.flush(&mut writer, FLUSH_ON_CLOSE).await;
+                    break;
+                }
+            },
+        };
+        if let Err(e) = queued {
+            // 書き込みの失敗、または、送信待ちの上限超え。読み取り側へ理由を伝えて終わる。
+            let _ = output.send(Err(e)).await;
+            break;
         }
     }
     let _ = writer.shutdown().await;
-}
-
-/// 書き込みに失敗したらエラーを読み取り側へ通知する。
-async fn write_all(
-    writer: &mut OwnedWriteHalf,
-    data: &[u8],
-    output: &mpsc::Sender<Output>,
-) -> Result<(), ()> {
-    if let Err(e) = writer.write_all(data).await {
-        let _ = output.send(Err(TerminalError::io("Telnet送信", e))).await;
-        return Err(());
-    }
-    Ok(())
 }
 
 #[async_trait]

@@ -65,6 +65,34 @@ export const scriptUsesPassword = (text: string): boolean => {
   return parsed.ok && parsed.steps.some((s) => s.send.includes(PASSWORD_TOKEN));
 };
 
+/** パスワードを聞くプロンプトらしい「待つ文字列」。 */
+const PASSWORD_PROMPT =
+  /pass(?:word|phrase|code|wd)|secret|パスワード|パスフレーズ|暗証/i;
+
+/**
+ * パスワードを聞かれて、`{password}` ではない文字列を送っている行の番号（1始まり）。なければ `null`。
+ *
+ * スクリプトは平文で保存される。パスワードは `{password}` と書けば、接続のときに入力した値を使い、
+ * 保存されない。
+ */
+export function literalPasswordLine(text: string): number | null {
+  const lines = text.split(/\r\n|\r|\n/);
+  for (const [index, raw] of lines.entries()) {
+    const line = raw.trim();
+    const at = line.indexOf("=>");
+    if (line === "" || line.startsWith("#") || at < 0) continue;
+    const send = line.slice(at + 2).trim();
+    if (
+      PASSWORD_PROMPT.test(line.slice(0, at)) &&
+      send !== "" &&
+      !send.includes(PASSWORD_TOKEN)
+    ) {
+      return index + 1;
+    }
+  }
+  return null;
+}
+
 /** 画面制御用のエスケープシーケンスと、改行以外の制御文字を取り除く。 */
 export function stripTerminalControls(text: string): string {
   return (

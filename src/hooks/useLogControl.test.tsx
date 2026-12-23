@@ -5,6 +5,7 @@ const api = vi.hoisted(() => ({
   startSessionLog: vi.fn(),
   stopSessionLog: vi.fn(),
   defaultLogPath: vi.fn(),
+  pickLogPath: vi.fn(),
   onLogError: vi.fn(),
 }));
 vi.mock("../lib/terminal-api", () => api);
@@ -64,7 +65,14 @@ describe("useLogControl", () => {
     expect(result.current.dialogPath).toBeNull();
   });
 
-  it("既定パスの取得に失敗しても、空の初期値で開ける（手入力で開始できる）", async () => {
+  it("保存先を選ぶ: タブ名をもとにしたファイル名を、初期値として渡す", async () => {
+    api.pickLogPath.mockResolvedValue("/Users/me/x.log");
+    const { result } = setup();
+    await expect(result.current.pickPath()).resolves.toBe("/Users/me/x.log");
+    expect(api.pickLogPath).toHaveBeenCalledWith("alice@h.log");
+  });
+
+  it("既定パスの取得に失敗しても、空の初期値で開ける（保存先を選べば開始できる）", async () => {
     api.defaultLogPath.mockRejectedValue("取得失敗");
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const { result } = setup();

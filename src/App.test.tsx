@@ -32,6 +32,8 @@ const api = vi.hoisted(() => ({
   updateProfile: vi.fn(),
   saveSettings: vi.fn(),
   onOpenSettings: vi.fn(),
+  onAppNotice: vi.fn(),
+  forgetSshPassword: vi.fn(),
   saveProfile: vi.fn(),
   deleteProfile: vi.fn(),
 }));
@@ -107,6 +109,7 @@ import {
 import { DEFAULT_SETTINGS, type Settings } from "./lib/settings";
 import type { SessionState } from "./lib/terminal-api";
 
+let appNotice: (message: string) => void = () => {};
 let openSettingsFromMenu: () => void;
 const withStartup = (startup: Settings["startup"]): Settings => ({
   ...DEFAULT_SETTINGS,
@@ -151,11 +154,24 @@ beforeEach(() => {
     openSettingsFromMenu = cb;
     return () => {};
   });
+  api.onAppNotice.mockImplementation(async (cb) => {
+    appNotice = cb;
+    return () => {};
+  });
   api.saveProfile.mockResolvedValue({ id: "new", name: "n", values: {} });
   api.deleteProfile.mockResolvedValue(true);
 });
 
 describe("App", () => {
+  it("バックエンドからの知らせ（Keychain に保存できなかった、など）を通知欄に出す", async () => {
+    render(<App />);
+    await waitFor(() => expect(api.onAppNotice).toHaveBeenCalled());
+    act(() => appNotice("接続しましたが、保存できませんでした"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "接続しましたが、保存できませんでした",
+    );
+  });
+
   it("アプリ名と空状態を表示する", () => {
     render(<App />);
     expect(

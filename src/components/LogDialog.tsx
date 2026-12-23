@@ -2,6 +2,7 @@ import { useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
+import { errorMessage } from "../lib/errors";
 import type { LogConfig } from "../lib/terminal-api";
 import { Button } from "./ui/button";
 import {
@@ -14,7 +15,7 @@ import { Input, Select } from "./ui/input";
 import { Label } from "./ui/label";
 
 const logSchema = z.object({
-  path: z.string().trim().min(1, "保存先を入力してください"),
+  path: z.string().trim().min(1, "「変更…」から保存先を選んでください"),
   mode: z.enum(["Text", "Raw"]),
   timestamps: z.boolean(),
   append: z.boolean(),
@@ -23,7 +24,10 @@ const logSchema = z.object({
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** 既定の保存先（バックエンドが決めたもの）。 */
   defaultPath: string;
+  /** 保存先を、保存ダイアログで選ぶ（キャンセルなら null）。 */
+  onPickPath: () => Promise<string | null>;
   /** 記録の開始。失敗（reject）したらメッセージを表示してダイアログを開いたままにする。 */
   onSubmit: (config: LogConfig) => Promise<void>;
 }
@@ -32,12 +36,14 @@ export function LogDialog({
   open,
   onOpenChange,
   defaultPath,
+  onPickPath,
   onSubmit,
 }: Props) {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const {
     register,
     handleSubmit,
+    setValue,
     formState: { errors },
   } = useForm<LogConfig>({
     resolver: zodResolver(logSchema),
@@ -49,15 +55,24 @@ export function LogDialog({
     },
   });
 
+  // 保存先は、手では書き換えられない（バックエンドは、自分が渡したパスだけを受け付ける）。
+  const pickPath = async () => {
+    setSubmitError(null);
+    try {
+      const picked = await onPickPath();
+      if (picked !== null) setValue("path", picked, { shouldValidate: true });
+    } catch (e) {
+      setSubmitError(`保存先を選べません: ${errorMessage(e)}`);
+    }
+  };
+
   const submit = handleSubmit(async (config) => {
     setSubmitError(null);
     try {
       await onSubmit(config);
       onOpenChange(false);
     } catch (e) {
-      setSubmitError(
-        `ログを開始できません: ${e instanceof Error ? e.message : String(e)}`,
-      );
+      setSubmitError(`ログを開始できません: ${errorMessage(e)}`);
     }
   });
 
@@ -71,7 +86,17 @@ export function LogDialog({
         <form onSubmit={submit} className="mt-4 grid gap-3" noValidate>
           <div className="grid gap-1">
             <Label htmlFor="log-path">保存先</Label>
-            <Input id="log-path" autoComplete="off" {...register("path")} />
+            <div className="flex gap-2">
+              <Input
+                id="log-path"
+                readOnly
+                className="flex-1"
+                {...register("path")}
+              />
+              <Button type="button" variant="outline" onClick={pickPath}>
+                変更…
+              </Button>
+            </div>
             {errors.path && (
               <p role="alert" className="text-xs text-red-400">
                 {errors.path.message}

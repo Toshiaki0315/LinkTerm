@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_serial::{SerialPort, SerialPortBuilderExt};
 
+use super::outbox::{FLUSH_ON_CLOSE, Outbox};
 use super::{
     ControlSignal, IncomingConverter, RxNewline, TerminalError, TerminalSession, TerminalSize,
     TxNewline, convert_outgoing,
@@ -285,6 +286,9 @@ async fn pump<S>(
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut buf = vec![0u8; READ_BUFFER_SIZE];
+    // 送るデータは、いったん溜めて、受信や指示と並行して送る
+    // （フロー制御で相手が止まっていても、受信・信号線の操作・切断ができる）。
+    let mut outbox = Outbox::new();
     loop {
         tokio::select! {
             read = reader.read(&mut buf) => match read {
@@ -299,10 +303,22 @@ async fn pump<S>(
                     break;
                 }
             },
+            written = writer.write(outbox.front()), if !outbox.is_empty() => match written {
+                Ok(0) => {
+                    let e = std::io::ErrorKind::WriteZero.into();
+                    let _ = output.send(Err(TerminalError::io("シリアル送信", e))).await;
+                    break;
+                }
+                Ok(n) => outbox.consume(n),
+                Err(e) => {
+                    let _ = output.send(Err(TerminalError::io("シリアル送信", e))).await;
+                    break;
+                }
+            },
             cmd = commands.recv() => match cmd {
                 Some(Command::Data(data)) => {
-                    if let Err(e) = writer.write_all(&data).await {
-                        let _ = output.send(Err(TerminalError::io("シリアル送信", e))).await;
+                    if let Err(e) = outbox.push(&data) {
+                        let _ = output.send(Err(e)).await;
                         break;
                     }
                 }
@@ -319,7 +335,10 @@ async fn pump<S>(
                     let result = send_break(control.as_mut(), duration).await;
                     let _ = reply.send(result);
                 }
-                Some(Command::Close) | None => break,
+                Some(Command::Close) | None => {
+                    outbox.flush(&mut writer, FLUSH_ON_CLOSE).await;
+                    break;
+                }
             },
         }
     }
@@ -465,6 +484,28 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::super::ControlSignal;
+
+    #[tokio::test]
+    async fn a_device_that_stops_reading_does_not_block_receiving_or_closing() {
+        use tokio::io::AsyncWriteExt;
+        let (mut s, mut device) = pair();
+        // 相手（フロー制御で止まった機器など）が受け取らない量を送っても、書き込みは返る。
+        let chunk = vec![b'x'; 64 * 1024];
+        timeout(Duration::from_secs(5), async {
+            for _ in 0..200 {
+                s.write(&chunk).await.unwrap();
+            }
+        })
+        .await
+        .expect("送信が詰まると、書き込みが返らない");
+        // 送信が詰まっていても、受信は届く。
+        device.write_all(b"ready").await.unwrap();
+        read_until(&mut s, b"ready").await;
+        timeout(Duration::from_secs(2), s.close())
+            .await
+            .expect("送信が詰まると、閉じられない")
+            .unwrap();
+    }
 
     #[derive(Clone, Default)]
     struct Calls(Arc<Mutex<Vec<(String, std::time::Instant)>>>);

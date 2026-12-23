@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { parseLoginScript, scriptUsesPassword } from "./auto-login";
+import {
+  literalPasswordLine,
+  parseLoginScript,
+  scriptUsesPassword,
+} from "./auto-login";
 import { TAB_COLOR_IDS } from "./tab-colors";
 import type { StartRequest } from "./terminal-api";
 
@@ -301,7 +305,16 @@ const loginScript = z
   .refine(
     (v) => parseLoginScript(v).ok,
     "自動ログインの書き方が正しくありません",
-  );
+  )
+  .superRefine((v, ctx) => {
+    const line = literalPasswordLine(v);
+    if (line !== null) {
+      ctx.addIssue({
+        code: "custom",
+        message: `${line}行目: パスワードは直接書かず、{password} と書いてください（スクリプトは平文で保存されます）`,
+      });
+    }
+  });
 const loginPassword = z.string().default("");
 
 /** `{password}` を使うスクリプトには、ログイン用パスワードが要る。 */

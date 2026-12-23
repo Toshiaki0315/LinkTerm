@@ -3,12 +3,7 @@ import { PLAIN_TEXT_PROPS } from "../lib/text-input";
 import { Trash2 } from "lucide-react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { scriptUsesPassword } from "../lib/auto-login";
-import {
-  useForm,
-  useWatch,
-  type FieldErrors,
-  type Resolver,
-} from "react-hook-form";
+import { useForm, useWatch, type Resolver } from "react-hook-form";
 import {
   connectionSchema,
   defaultConnectionValues,
@@ -17,9 +12,12 @@ import {
   stripSecrets,
   type ConnectionValues,
 } from "../lib/connection-schema";
+import { errorMessage } from "../lib/errors";
 import {
+  forgetSshPassword,
   listSerialPorts,
   listSshHosts,
+  type ForgetPasswordTarget,
   type SavedProfile,
 } from "../lib/terminal-api";
 import {
@@ -39,57 +37,10 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import type { Macro } from "../lib/macros";
+import { ConnectionSerialFields } from "./connection/ConnectionSerialFields";
+import { ConnectionSshFields } from "./connection/ConnectionSshFields";
+import { Field, message, type FormValues } from "./connection/fields";
 import { Input, Select } from "./ui/input";
-import { Label } from "./ui/label";
-
-/** フォーム上は全項目を平坦に保持し、種別ごとの検証・切り出しは Zod が行う。 */
-interface FormValues {
-  /** 保存済みの接続の選択・保存の指定。接続設定そのものではないため Zod の検証対象外。 */
-  profileId: string;
-  saveProfile: boolean;
-  profileName: string;
-  /** 保存するときのフォルダー。 */
-  profileFolder: string;
-  /** 保存するときのタグ（カンマ区切り）。 */
-  profileTags: string;
-  type: ConnectionValues["type"];
-  encoding: (typeof ENCODINGS)[number];
-  /** 端末の種類（TERM）。SSH / Telnet で使う。 */
-  termType: (typeof TERM_TYPES)[number];
-  /** タブの色。空は色なし。 */
-  tabColor?: string;
-  /** 接続後に実行するマクロの名前。空は実行しない。 */
-  connectMacro: string;
-  localEcho: "auto" | "on" | "off";
-  host: string;
-  port: number;
-  username: string;
-  useSshConfig: boolean;
-  jumpHosts: string;
-  forwards: string;
-  socksPorts: string;
-  remoteForwards: string;
-  agentForwarding: boolean;
-  authKind: "password" | "keychain" | "keyFile" | "agent";
-  password: string;
-  remember: boolean;
-  keyPath: string;
-  passphrase: string;
-  /** 自動ログインのスクリプト（Telnet / シリアル）。 */
-  loginScript: string;
-  /** スクリプトの `{password}` に使う値。保存しない。 */
-  loginPassword: string;
-  txNewline: "Cr" | "Lf" | "CrLf";
-  rxNewline: "Raw" | "LfToCrLf" | "CrToCrLf";
-  serialPort: string;
-  /** 一覧から選ばず、ポート名を手入力する。 */
-  serialPortManual: boolean;
-  baudRate: number;
-  dataBits: "Five" | "Six" | "Seven" | "Eight";
-  parity: "None" | "Odd" | "Even";
-  stopBits: "One" | "Two";
-  flowControl: "None" | "Software" | "Hardware";
-}
 
 interface Props {
   open: boolean;
@@ -100,6 +51,8 @@ interface Props {
   loadSerialPorts?: () => Promise<string[]>;
   /** ~/.ssh/config の Host の別名（ホスト名の候補）。 */
   loadSshHosts?: () => Promise<string[]>;
+  /** Keychain に保存したパスワードを消す。消したアカウント名（`user@host:port`）を返す。 */
+  onForgetPassword?: (target: ForgetPasswordTarget) => Promise<string>;
   profiles?: SavedProfile[];
   /** 保存しているマクロ（「接続後に実行するマクロ」の選択肢）。 */
   macros?: Macro[];
@@ -130,39 +83,6 @@ const EXTRA_DEFAULTS = {
   serialPortManual: false,
 };
 
-/** 手入力を選ぶ選択肢の値。 */
-const MANUAL_PORT = "__manual__";
-
-const BAUD_RATES = [
-  1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600,
-];
-
-function Field({
-  label,
-  error,
-  children,
-}: {
-  label: string;
-  error?: string;
-  children: (id: string) => React.ReactNode;
-}) {
-  const id = `field-${label}`;
-  return (
-    <div className="grid gap-1">
-      <Label htmlFor={id}>{label}</Label>
-      {children(id)}
-      {error && (
-        <p role="alert" className="text-xs text-red-400">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-}
-
-const message = (errors: FieldErrors<FormValues>, key: keyof FormValues) =>
-  errors[key]?.message as string | undefined;
-
 export function ConnectionDialog({
   open,
   initialValues,
@@ -170,6 +90,7 @@ export function ConnectionDialog({
   onSubmit,
   loadSerialPorts = listSerialPorts,
   loadSshHosts = listSshHosts,
+  onForgetPassword = forgetSshPassword,
   profiles = [],
   macros = [],
   onManageProfiles,
@@ -195,6 +116,20 @@ export function ConnectionDialog({
   });
   const type = useWatch({ control, name: "type" });
   const authKind = useWatch({ control, name: "authKind" });
+  const host = useWatch({ control, name: "host" });
+  /** Keychain のパスワードを削除した結果の知らせ。入力中のホストが変わったら出さない。 */
+  const [forgetNote, setForgetNote] = useState<{
+    host: string;
+    text: string;
+  } | null>(null);
+  const forgetPassword = () => {
+    const { host, port, username, useSshConfig } = getValues();
+    const note = (text: string) => setForgetNote({ host, text });
+    onForgetPassword({ host: host.trim(), port, username, useSshConfig }).then(
+      (account) => note(`${account} のパスワードを Keychain から削除しました`),
+      (e: unknown) => note(`削除できません: ${errorMessage(e)}`),
+    );
+  };
   const loginScript = useWatch({ control, name: "loginScript" });
   const connectMacro = useWatch({ control, name: "connectMacro" }) ?? "";
   const [portList, setPortList] = useState<{
@@ -527,143 +462,14 @@ export function ConnectionDialog({
           )}
 
           {type === "ssh" && (
-            <>
-              <Field label="ユーザー名" error={message(errors, "username")}>
-                {(id) => (
-                  <Input
-                    id={id}
-                    autoComplete="off"
-                    placeholder="空欄なら ~/.ssh/config の User"
-                    {...register("username")}
-                  />
-                )}
-              </Field>
-              <label className="flex items-center gap-2 text-sm">
-                <input type="checkbox" {...register("useSshConfig")} />
-                ~/.ssh/config を使う
-              </label>
-              <Field
-                label="踏み台（ProxyJump）"
-                error={message(errors, "jumpHosts")}
-              >
-                {(id) => (
-                  <Input
-                    id={id}
-                    autoComplete="off"
-                    placeholder="user@bastion:22,gateway（空欄なら ~/.ssh/config の設定）"
-                    {...register("jumpHosts")}
-                  />
-                )}
-              </Field>
-              <Field
-                label="ポートフォワード（-L）"
-                error={message(errors, "forwards")}
-              >
-                {(id) => (
-                  <Input
-                    id={id}
-                    autoComplete="off"
-                    placeholder="8080:db.internal:5432,9000:localhost:80（この Mac の 127.0.0.1 のみ）"
-                    {...register("forwards")}
-                  />
-                )}
-              </Field>
-              <Field
-                label="リモートフォワード（-R）"
-                error={message(errors, "remoteForwards")}
-              >
-                {(id) => (
-                  <Input
-                    id={id}
-                    autoComplete="off"
-                    placeholder="9000:localhost:3000（サーバーの localhost:9000 → この Mac の localhost:3000）。待ち受けアドレスは 0.0.0.0:9000:… のように先頭へ"
-                    {...register("remoteForwards")}
-                  />
-                )}
-              </Field>
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  className="mt-1"
-                  {...register("agentForwarding")}
-                />
-                <span>
-                  SSH Agent を接続先へ転送する（-A）
-                  <span className="block text-xs text-amber-300">
-                    接続先の管理者や侵入者が、接続中はあなたの鍵で署名できてしまいます。信頼できる接続先だけで使ってください。
-                  </span>
-                </span>
-              </label>
-              <Field
-                label="SOCKS プロキシ（-D）のポート"
-                error={message(errors, "socksPorts")}
-              >
-                {(id) => (
-                  <Input
-                    id={id}
-                    autoComplete="off"
-                    placeholder="1080（ブラウザのプロキシ設定に SOCKS5 127.0.0.1:1080）"
-                    {...register("socksPorts")}
-                  />
-                )}
-              </Field>
-              <Field label="認証方式">
-                {(id) => (
-                  <Select id={id} {...register("authKind")}>
-                    <option value="password">パスワード</option>
-                    <option value="keychain">
-                      Keychainの保存済みパスワード
-                    </option>
-                    <option value="keyFile">秘密鍵</option>
-                    <option value="agent">SSH Agent</option>
-                  </Select>
-                )}
-              </Field>
-              {authKind === "password" && (
-                <>
-                  <Field label="パスワード" error={message(errors, "password")}>
-                    {(id) => (
-                      <Input
-                        id={id}
-                        type="password"
-                        autoComplete="off"
-                        {...register("password")}
-                      />
-                    )}
-                  </Field>
-                  <label className="flex items-center gap-2 text-sm">
-                    <input type="checkbox" {...register("remember")} />
-                    Keychainに保存する
-                  </label>
-                </>
-              )}
-              {authKind === "keyFile" && (
-                <>
-                  <Field
-                    label="秘密鍵のパス"
-                    error={message(errors, "keyPath")}
-                  >
-                    {(id) => (
-                      <Input
-                        id={id}
-                        placeholder="~/.ssh/id_ed25519（空欄なら ~/.ssh/config の IdentityFile）"
-                        {...register("keyPath")}
-                      />
-                    )}
-                  </Field>
-                  <Field label="パスフレーズ">
-                    {(id) => (
-                      <Input
-                        id={id}
-                        type="password"
-                        autoComplete="off"
-                        {...register("passphrase")}
-                      />
-                    )}
-                  </Field>
-                </>
-              )}
-            </>
+            <ConnectionSshFields
+              register={register}
+              errors={errors}
+              authKind={authKind}
+              host={host}
+              forgetNote={forgetNote}
+              onForgetPassword={forgetPassword}
+            />
           )}
 
           {(type === "telnet" || type === "serial") && (
@@ -748,103 +554,15 @@ export function ConnectionDialog({
           )}
 
           {type === "serial" && (
-            <>
-              <Field
-                label="シリアルポート"
-                error={message(errors, "serialPort")}
-              >
-                {(id) => (
-                  <Select
-                    id={id}
-                    value={manualPort ? MANUAL_PORT : serialPort}
-                    onChange={(e) => {
-                      const manual = e.target.value === MANUAL_PORT;
-                      setValue("serialPortManual", manual);
-                      setValue("serialPort", manual ? "" : e.target.value, {
-                        shouldValidate: false,
-                      });
-                    }}
-                  >
-                    <option value="">選択してください</option>
-                    {ports.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                    <option value={MANUAL_PORT}>手入力…</option>
-                  </Select>
-                )}
-              </Field>
-              {manualPort && (
-                <Field label="ポート名（手入力）">
-                  {(id) => (
-                    <Input
-                      id={id}
-                      autoComplete="off"
-                      placeholder="/dev/cu.usbserial-1410"
-                      {...register("serialPort")}
-                    />
-                  )}
-                </Field>
-              )}
-              {portsError && (
-                <p role="alert" className="text-xs text-red-400">
-                  {portsError}
-                </p>
-              )}
-              <div className="grid grid-cols-2 gap-2">
-                <Field label="ボーレート" error={message(errors, "baudRate")}>
-                  {(id) => (
-                    <Select
-                      id={id}
-                      {...register("baudRate", { valueAsNumber: true })}
-                    >
-                      {BAUD_RATES.map((b) => (
-                        <option key={b} value={b}>
-                          {b}
-                        </option>
-                      ))}
-                    </Select>
-                  )}
-                </Field>
-                <Field label="データビット">
-                  {(id) => (
-                    <Select id={id} {...register("dataBits")}>
-                      <option value="Five">5</option>
-                      <option value="Six">6</option>
-                      <option value="Seven">7</option>
-                      <option value="Eight">8</option>
-                    </Select>
-                  )}
-                </Field>
-                <Field label="パリティ">
-                  {(id) => (
-                    <Select id={id} {...register("parity")}>
-                      <option value="None">なし</option>
-                      <option value="Odd">奇数</option>
-                      <option value="Even">偶数</option>
-                    </Select>
-                  )}
-                </Field>
-                <Field label="ストップビット">
-                  {(id) => (
-                    <Select id={id} {...register("stopBits")}>
-                      <option value="One">1</option>
-                      <option value="Two">2</option>
-                    </Select>
-                  )}
-                </Field>
-                <Field label="フロー制御">
-                  {(id) => (
-                    <Select id={id} {...register("flowControl")}>
-                      <option value="None">なし</option>
-                      <option value="Software">ソフトウェア (XON/XOFF)</option>
-                      <option value="Hardware">ハードウェア (RTS/CTS)</option>
-                    </Select>
-                  )}
-                </Field>
-              </div>
-            </>
+            <ConnectionSerialFields
+              register={register}
+              errors={errors}
+              setValue={setValue}
+              ports={ports}
+              portsError={portsError}
+              serialPort={serialPort}
+              manualPort={manualPort}
+            />
           )}
 
           <label className="flex items-center gap-2 text-sm">

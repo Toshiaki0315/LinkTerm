@@ -170,7 +170,8 @@ mod tests {
             report,
             ImportReport {
                 added: 1,
-                skipped: 0
+                skipped: 0,
+                restricted: 0
             }
         );
         assert_eq!(other.list().unwrap()[0].name, "本番");
