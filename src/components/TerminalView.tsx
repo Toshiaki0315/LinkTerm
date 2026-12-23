@@ -1,3 +1,4 @@
+import { sanitizePaste } from "../lib/paste";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { ImageAddon } from "@xterm/addon-image";
@@ -208,6 +209,16 @@ export const TerminalView = forwardRef<TerminalHandle, Props>(
       const resizeSub = term.onResize(({ cols, rows }) =>
         onResizeRef.current(cols, rows),
       );
+      // ⌘V の貼り付けは、端末（xterm.js）に届く前にここで受ける。
+      // 端末は文字列の中身を確認しないので、貼り付けの終わりの印を取り除いてから渡す。
+      const onPaste = (event: ClipboardEvent) => {
+        const text = event.clipboardData?.getData("text/plain");
+        if (text === undefined) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (text !== "") term.paste(sanitizePaste(text));
+      };
+      container.addEventListener("paste", onPaste, true);
       const observer = new ResizeObserver(() => {
         // 非表示（display:none）中はサイズが0になるため再計算しない。
         if (container.offsetParent !== null) fit.fit();
@@ -216,6 +227,7 @@ export const TerminalView = forwardRef<TerminalHandle, Props>(
       fit.fit();
 
       return () => {
+        container.removeEventListener("paste", onPaste, true);
         observer.disconnect();
         dataSub.dispose();
         bellSub.dispose();
@@ -326,7 +338,7 @@ export const TerminalView = forwardRef<TerminalHandle, Props>(
         getSelection: () => termRef.current?.getSelection() ?? "",
         selectAll: () => termRef.current?.selectAll(),
         clear: () => termRef.current?.clear(),
-        paste: (text) => termRef.current?.paste(text),
+        paste: (text) => termRef.current?.paste(sanitizePaste(text)),
       }),
       [],
     );

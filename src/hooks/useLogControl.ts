@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   defaultLogPath,
@@ -6,9 +7,6 @@ import {
   stopSessionLog,
   type LogConfig,
 } from "../lib/terminal-api";
-
-const errorMessage = (e: unknown) =>
-  e instanceof Error ? e.message : String(e);
 
 interface Options {
   /** 接続確立後のセッションID。未確立なら操作できない。 */
@@ -23,6 +21,23 @@ export function useLogControl({ sessionId, title }: Options) {
   const [error, setError] = useState<string | null>(null);
   /** 開始コマンドの応答待ちの間に、失敗イベントが届いたか。 */
   const failedWhileStarting = useRef(false);
+  /** 記録していたセッションが終わった（次のセッションが始まったら、止まったことを知らせる）。 */
+  const [interrupted, setInterrupted] = useState(false);
+  const [seenSession, setSeenSession] = useState(sessionId);
+  if (sessionId !== seenSession) {
+    // 記録はセッションごと。切断・再接続で別のセッションになったら、もう記録されていない。
+    setSeenSession(sessionId);
+    if (logging) {
+      setLogging(false);
+      setInterrupted(true);
+    }
+    if (sessionId !== null && (logging || interrupted)) {
+      setInterrupted(false);
+      setError(
+        "再接続したため、ログの記録は止まっています。続けるには、もう一度開始してください",
+      );
+    }
+  }
 
   useEffect(() => {
     let disposed = false;

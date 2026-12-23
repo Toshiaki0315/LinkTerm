@@ -130,6 +130,21 @@ test.describe("SFTP", () => {
     expect(await calls(page, "sftp_remove")).toHaveLength(1);
   });
 
+  test("SFTP を開いている間は、⌘W・⌘T が効かない（転送中のペインを閉じない）", async ({
+    page,
+  }) => {
+    await openSftp(page);
+    await page.keyboard.press("Meta+w");
+    await page.keyboard.press("Meta+t");
+    // 接続ダイアログは開かず、SFTP のダイアログだけが残る。
+    await expect(page.getByRole("dialog")).toHaveCount(1);
+    await expect(page.getByRole("dialog")).toContainText("a.txt");
+    // 閉じると、タブはそのまま残っている（ダイアログの表示中、背後のタブは読み上げの対象外）。
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByRole("tab")).toHaveCount(1);
+  });
+
   test("分割したペインでも SFTP が使える", async ({ page }) => {
     await openApp(page);
     await openSshTab(page);

@@ -1,3 +1,4 @@
+import { escapeRegExp, hasNestedQuantifier } from "./regex-safety";
 import { tabColorHex, type TabColorId } from "./tab-colors";
 
 /** ハイライト規則。Rust 側（src-tauri/src/highlights.rs）の検証が正。 */
@@ -30,9 +31,6 @@ export const newRule = (id: string): HighlightRule => ({
   notify: false,
 });
 
-const escapeRegExp = (text: string) =>
-  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 export interface CompiledRule {
   rule: HighlightRule;
   re: RegExp;
@@ -44,6 +42,9 @@ export function validateRule(rule: HighlightRule): string | null {
   if ([...rule.pattern].length > MAX_PATTERN_CHARS)
     return `文字列は${MAX_PATTERN_CHARS}文字以内で入力してください`;
   if (rule.regex) {
+    // 出力のたびに照合するので、時間がかかりすぎる形の式は、画面が固まる前に断る。
+    if (hasNestedQuantifier(rule.pattern))
+      return "この正規表現は使えません（(a+)+ のように、繰り返しの中の繰り返しは照合に時間がかかりすぎます）";
     try {
       const re = new RegExp(rule.pattern, "u");
       // 空の文字列に一致する式は、すべての位置に一致してしまう。
@@ -183,17 +184,21 @@ export class OutputMatcher {
     this.carry = combined.slice(-CARRY_CHARS);
     const hits = new Map<string, HighlightRule>();
     // 持ち越し分だけで完結する一致は、すでに報告済み。新しい文字列に終わりがかかるものだけを数える。
-    let offset = 0;
-    for (const line of combined.split(/\r\n|\r|\n/)) {
-      const lineEnd = offset + line.length;
-      if (lineEnd > boundary) {
-        for (const m of findMatches(line, this.compiled)) {
-          if (offset + m.end > boundary) hits.set(m.rule.id, m.rule);
-        }
+    const scan = (line: string, offset: number) => {
+      if (offset + line.length <= boundary) return;
+      for (const m of findMatches(line, this.compiled)) {
+        if (offset + m.end > boundary) hits.set(m.rule.id, m.rule);
       }
-      // 改行コード分（最大 2）を足す。厳密でなくても、境界の判定に支障はない。
-      offset = lineEnd + 1;
+    };
+    // 行の位置は、改行コードの実際の長さ（CRLF は 2）で数える。
+    // ずれると、持ち越し分との境界を見誤り、新しい行の一致を「報告済み」として捨ててしまう。
+    const newline = /\r\n|\r|\n/g;
+    let offset = 0;
+    for (let m = newline.exec(combined); m; m = newline.exec(combined)) {
+      scan(combined.slice(offset, m.index), offset);
+      offset = m.index + m[0].length;
     }
+    scan(combined.slice(offset), offset);
     return [...hits.values()];
   }
 }

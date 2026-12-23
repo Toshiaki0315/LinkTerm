@@ -884,6 +884,22 @@ describe("TerminalView", () => {
       expect(term.paste).toHaveBeenCalledWith("pasted\ntext");
     });
 
+    it("貼り付ける文字列から、貼り付けの終わりの印を取り除く（メニューからも、キー操作からも）", () => {
+      const { handle, root } = mount();
+      const term = xterm.instances[0];
+      handle.paste("a\u001b[201~b\n");
+      expect(term.paste).toHaveBeenLastCalledWith("ab\n");
+
+      // ⌘V（ブラウザの貼り付けイベント）は、端末に任せず、ここで受けて同じ処理を通す。
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", {
+        value: { getData: () => "x\u001b[201~y" },
+      });
+      (root.firstElementChild ?? root).dispatchEvent(event);
+      expect(term.paste).toHaveBeenLastCalledWith("xy");
+      expect(event.defaultPrevented).toBe(true);
+    });
+
     it("右クリックで、ブラウザ標準のメニューではなく、位置つきで通知する", () => {
       const { root, onContextMenu } = mount();
       const notPrevented = fireEvent.contextMenu(root, {

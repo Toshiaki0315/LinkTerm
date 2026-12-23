@@ -387,3 +387,85 @@ describe("そのほかの命令", () => {
     expect((await run("clearscreen 3")).result.status).toBe("error");
   });
 });
+
+describe("TtlRunner: 暴走の歯止め", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("照合に時間がかかりすぎる形の正規表現（量指定子の入れ子）は、実行せずにエラーにする", async () => {
+    for (const script of [
+      "strmatch 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab' '^(a+)+$'",
+      "s = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'\nstrreplace s 1 '(a*)*$' 'x'\nsprintf2 r '%d' result\nsend r",
+      "waitregex '(\\w+\\s?)+$'",
+      "strmatch 'x' '(?:a{1,}){2,}b'",
+    ]) {
+      const started = Date.now();
+      const { runner, f } = make(script);
+      const result = await runner.run();
+      expect(Date.now() - started).toBeLessThan(1000);
+      // strreplace は、使えない正規表現なら result が -1（Tera Term と同じ）。
+      if (script.includes("strreplace")) {
+        expect(f.sent.join("")).toBe("-1");
+      } else {
+        expect(result).toMatchObject({ status: "error" });
+        expect((result as { message: string }).message).toContain("正規表現");
+      }
+    }
+  });
+
+  it("ふつうの正規表現（入れ子でない量指定子・エスケープした記号）は、これまでどおり使える", async () => {
+    const { f } = await run(
+      "strmatch 'id=42 ok' 'id=([0-9]+)\\s+(ok|ng)'\nsend groupmatchstr1\nstrmatch 'a+b' '(a\\+)+b'\nsend result",
+    );
+    expect(f.sent.join("")).toBe("42\u0001");
+  });
+
+  it("正規表現で照合する文字列が長すぎれば、エラーにする", async () => {
+    const { result } = await run(
+      "s = 'ab'\nfor i 1 14\ns = s + s\nnext\nstrmatch s 'b$'",
+    );
+    expect(result).toMatchObject({ status: "error" });
+    expect((result as { message: string }).message).toContain("長すぎ");
+  });
+
+  it("文字列は、決めた長さを超えて伸ばせない（代入・配列・sprintf2 の幅）", async () => {
+    for (const script of [
+      "s = 'ab'\nfor i 1 30\ns = s + s\nnext",
+      "strdim a 2\na[0] = 'ab'\nfor i 1 30\na[0] = a[0] + a[0]\nnext",
+      "sprintf2 v '%50000000d' 1",
+      "s = 'ab'\nfor i 1 30\nstrconcat s s\nnext",
+    ]) {
+      const { result } = await run(script);
+      expect(result, script).toMatchObject({ status: "error" });
+      expect((result as { message: string }).message, script).toContain(
+        "長すぎ",
+      );
+    }
+  });
+
+  it("for のカウンターは、ほかの計算と同じく 32 ビットに収める", async () => {
+    const { f } = await run(
+      "for i 2147483646 2147483647\nnext\nsprintf2 r '%d' i\nsend r",
+    );
+    expect(f.sent.join("")).toBe("-2147483648");
+  });
+
+  it("とても長い timeout でも、すぐに時間切れにはしない", async () => {
+    const { runner, f } = make("timeout = 3000000\nwait 'x'\nsend result");
+    const done = runner.run();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.sent).toEqual([]);
+    runner.feed("x");
+    await done;
+    expect(f.sent.join("")).toBe("\u0001");
+  });
+
+  it("とても長い pause でも、すぐには次へ進まない", async () => {
+    const { runner, f } = make("pause 3000000\nsend 'late'");
+    const done = runner.run();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.sent).toEqual([]);
+    runner.stop();
+    await done;
+  });
+});

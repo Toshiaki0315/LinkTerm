@@ -17,6 +17,13 @@ describe("quotePath", () => {
     );
   });
 
+  it("C1 制御文字（8ビットの CSI など）と行区切り文字を含むパスは使わない", () => {
+    expect(quotePath("/tmp/a\u009b31mb")).toBeNull();
+    expect(quotePath("/tmp/a\u0085b")).toBeNull();
+    expect(quotePath("/tmp/a\u2028b")).toBeNull();
+    expect(quotePath("/tmp/a\u2029b")).toBeNull();
+  });
+
   it("日本語など ASCII 以外の文字は、そのまま", () => {
     expect(quotePath("/Users/me/資料/報告書 最終.pdf")).toBe(
       "/Users/me/資料/報告書\\ 最終.pdf",

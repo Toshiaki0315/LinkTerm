@@ -1,6 +1,9 @@
 import { TtlError } from "./errors";
 import type { Value } from "./expr";
 
+/** `sprintf` / `sprintf2` の幅・桁数の上限（1つの指定で巨大な文字列を作らせない）。 */
+const MAX_FIELD_WIDTH = 10_000;
+
 /** `strspecial`: `\\` `\n` `\t` を文字にする（Tera Term と同じ範囲）。 */
 export function strspecial(s: string): string {
   return s.replace(/\\([nt\\])/g, (_, c: string) =>
@@ -247,6 +250,11 @@ export function printf(format: string, args: Value[]): PrintfResult {
       precision = p;
     } else if (m[3] !== undefined) {
       precision = m[3] === "" ? 0 : Number(m[3]);
+    }
+    if (width > MAX_FIELD_WIDTH || (precision ?? 0) > MAX_FIELD_WIDTH) {
+      throw new TtlError(
+        `書式の幅・桁数が長すぎます（${MAX_FIELD_WIDTH}まで）`,
+      );
     }
     const arg = take();
     if (arg === undefined) return bad(3);

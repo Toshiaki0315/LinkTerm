@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useEffect, useState } from "react";
 import {
   DEFAULT_BINDINGS,
@@ -24,8 +25,6 @@ interface Props {
   onSave: (bindings: Bindings) => Promise<void>;
 }
 
-const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
 /** ショートカットの一覧と変更。「変更」を押してから、割り当てたいキーを押す。 */
 export function ShortcutsDialog({
   open,
@@ -45,7 +44,7 @@ export function ShortcutsDialog({
       await onSave(next);
       setMessage(null);
     } catch (e) {
-      setMessage({ kind: "error", text: `保存できません: ${describe(e)}` });
+      setMessage({ kind: "error", text: `保存できません: ${errorMessage(e)}` });
     }
   };
 

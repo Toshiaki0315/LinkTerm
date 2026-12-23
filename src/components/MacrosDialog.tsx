@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useMemo, useState } from "react";
 import { PLAIN_TEXT_PROPS } from "../lib/text-input";
 import {
@@ -28,8 +29,6 @@ interface Props {
   onRun?: (macro: Macro) => void;
 }
 
-const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
 /** マクロの一覧・追加・編集・削除・`.ttl` ファイルの読み込み・文法のチェック。 */
 export function MacrosDialog({
   open,
@@ -53,7 +52,7 @@ export function MacrosDialog({
       setError(null);
       return true;
     } catch (e) {
-      setError(`保存できません: ${describe(e)}`);
+      setError(`保存できません: ${errorMessage(e)}`);
       return false;
     }
   };
@@ -89,7 +88,7 @@ export function MacrosDialog({
           : d,
       );
     } catch (e) {
-      setError(`ファイルを読み込めません: ${describe(e)}`);
+      setError(`ファイルを読み込めません: ${errorMessage(e)}`);
     }
   };
 

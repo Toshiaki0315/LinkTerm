@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useState } from "react";
 import {
   MAX_PATTERN_CHARS,
@@ -25,8 +26,6 @@ interface Props {
   onSave: (rules: HighlightRule[]) => Promise<void>;
 }
 
-const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
 /** キーワードの強調（色付け）と通知の規則の一覧・追加・編集・削除。 */
 export function HighlightsDialog({ open, onOpenChange, rules, onSave }: Props) {
   const [draft, setDraft] = useState<HighlightRule | null>(null);
@@ -38,7 +37,7 @@ export function HighlightsDialog({ open, onOpenChange, rules, onSave }: Props) {
       setError(null);
       return true;
     } catch (e) {
-      setError(`保存できません: ${describe(e)}`);
+      setError(`保存できません: ${errorMessage(e)}`);
       return false;
     }
   };

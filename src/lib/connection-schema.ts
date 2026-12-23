@@ -260,6 +260,11 @@ const ssh = z
     remember: z.boolean().default(false),
     keyPath: z.string().default(""),
     passphrase: z.string().default(""),
+    /**
+     * 鍵にパスフレーズを使った（秘密ではない印）。パスフレーズそのものは保存しないので、
+     * 消したあとに「入力し直すまで接続できない」と分かるように、これだけを残す。
+     */
+    passphraseUsed: z.boolean().optional(),
   })
   .superRefine((v, ctx) => {
     if (!v.useSshConfig && v.username === "") {
@@ -464,8 +469,14 @@ export function requiresSecretAtOpen(v: {
   type?: unknown;
   authKind?: unknown;
   loginScript?: unknown;
+  passphraseUsed?: unknown;
 }): boolean {
-  if (v.type === "ssh") return v.authKind === "password";
+  if (v.type === "ssh") {
+    return (
+      v.authKind === "password" ||
+      (v.authKind === "keyFile" && v.passphraseUsed === true)
+    );
+  }
   if (v.type === "telnet" || v.type === "serial") {
     return (
       typeof v.loginScript === "string" && scriptUsesPassword(v.loginScript)
@@ -477,10 +488,53 @@ export function requiresSecretAtOpen(v: {
 /** 必要な秘密情報が、いま空になっている（消去済みの）接続か。 */
 export function isSecretMissing(v: ConnectionValues): boolean {
   if (!requiresSecretAtOpen(v)) return false;
-  if (v.type === "ssh") return v.password === "";
+  if (v.type === "ssh") {
+    return (v.authKind === "password" ? v.password : v.passphrase) === "";
+  }
   if (v.type === "telnet" || v.type === "serial")
     return (v.loginPassword ?? "") === "";
   return false;
+}
+
+/** 鍵にパスフレーズを使っているか（入力済み、または以前に使って消したあと）。 */
+function usesPassphrase(values: object): boolean {
+  const v = values as {
+    authKind?: unknown;
+    passphrase?: unknown;
+    passphraseUsed?: unknown;
+  };
+  if (v.authKind !== "keyFile") return false;
+  return typeof v.passphrase === "string" && v.passphrase !== ""
+    ? true
+    : v.passphraseUsed === true;
+}
+
+/**
+ * 秘密情報（パスワード・パスフレーズ・自動ログイン用パスワード）を空にした接続設定。
+ * メモリに持ち続けない・履歴に残さないために使う。消すものがなければ、同じ値を返す。
+ */
+export function blankSecrets(values: ConnectionValues): ConnectionValues {
+  if (values.type === "ssh") {
+    const used = usesPassphrase(values);
+    const unchanged =
+      values.password === "" &&
+      values.passphrase === "" &&
+      (values.passphraseUsed === true) === used;
+    if (unchanged) return values;
+    const { passphraseUsed: _used, ...rest } = values;
+    return {
+      ...rest,
+      password: "",
+      passphrase: "",
+      ...(used ? { passphraseUsed: true } : {}),
+    };
+  }
+  if (values.type === "telnet" || values.type === "serial") {
+    return (values.loginPassword ?? "") === ""
+      ? values
+      : { ...values, loginPassword: "" };
+  }
+  return values;
 }
 
 /**
@@ -508,11 +562,7 @@ export function parseSavedValues(raw: unknown): ConnectionValues | null {
   const parsed = connectionSchema.safeParse(candidate);
   if (!parsed.success) return null;
   const values = parsed.data;
-  if (values.type === "ssh") return { ...values, password: "", passphrase: "" };
-  if (values.type === "telnet" || values.type === "serial") {
-    return { ...values, loginPassword: "" };
-  }
-  return values;
+  return blankSecrets(values);
 }
 
 /** 保存・表示に使う値から、パスワード類を取り除く。 */
@@ -523,5 +573,8 @@ export function stripSecrets(
   delete rest.password;
   delete rest.passphrase;
   delete rest.loginPassword;
+  // パスフレーズそのものは残さず、「使っている」ことだけを残す。
+  delete rest.passphraseUsed;
+  if (usesPassphrase(values)) rest.passphraseUsed = true;
   return rest;
 }

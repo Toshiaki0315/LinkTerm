@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   cancelMacroDialogs,
   getCurrentMacroDialog,
+  registerMacroStop,
   showMacroDialog,
 } from "../lib/macro-dialog";
 import { MacroDialogHost } from "./MacroDialogHost";
@@ -138,6 +139,29 @@ describe("MacroDialogHost", () => {
     expect(second).toHaveValue("");
     await user.type(second, "bbb{Enter}");
     await expect(b).resolves.toBe("bbb");
+  });
+
+  it("ダイアログからマクロを停止できる（ダイアログを出し続けるマクロを、止められるようにする）", async () => {
+    const user = userEvent.setup();
+    render(<MacroDialogHost />);
+    let stopped = 0;
+    const unregister = registerMacroStop("t", () => (stopped += 1));
+    let answer: unknown = "unset";
+    act(() => {
+      void showMacroDialog("t", {
+        kind: "message",
+        message: "1",
+        title: "",
+      }).then((a) => (answer = a));
+      void showMacroDialog("t", { kind: "yesno", message: "2", title: "" });
+    });
+    await user.click(screen.getByRole("button", { name: "マクロを停止" }));
+    expect(stopped).toBe(1);
+    // このマクロが出していた要求は、すべて取り消される。
+    expect(getCurrentMacroDialog()).toBeUndefined();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(answer).toBeUndefined();
+    unregister();
   });
 
   it("マクロが止まって要求が取り消されたら、ダイアログを閉じる", async () => {

@@ -18,7 +18,7 @@ macOS向けのモダンなマルチプロトコルターミナルエミュレー
 - **設定**: メニューバー「LinkTerm → 設定…」（⌘,）でフォント（インストール済みのフォントからリストで選択）・サイズ・スクロールバック・カーソル点滅・起動時に開くターミナル（なし／ローカルシェル／保存済みの接続）を変更。保存先は `~/Library/Application Support/com.linkterm.app/settings.json`
 - **ローカルエコー**: 接続ごと／実行中に 自動・オン・オフを切替（Telnet は `remote_echo()` を自動判定）
 - **シリアル**: 送受信の改行変換、手入力のポート名、HEX ダンプ表示、DTR/RTS 操作、ブレーク送信
-- **SSH**: `~/.ssh/config` のホスト別名・User・Port・IdentityFile の解決（`Include`・`Match host` 対応）、踏み台（ProxyJump、複数段可）。踏み台にはパスワードを送らず、Agent → 鍵の順で認証。ポートフォワード（`-L`、SOCKS5プロキシ `-D`、リモートフォワード `-R`。待ち受けは両側ともループバックのみ。`~/.ssh/config` の `LocalForward` / `DynamicForward` / `RemoteForward` も反映）
+- **SSH**: `~/.ssh/config` のホスト別名・User・Port・IdentityFile の解決（`Include`・`Match host` 対応）、踏み台（ProxyJump、複数段可）。踏み台にはパスワードを送らず、Agent → 鍵の順で認証。`ProxyCommand` と、読み取れない `ProxyJump` があるホストは、直接はつながずにエラーにします（接続ダイアログの「踏み台」で指定すれば接続できます）。ポートフォワード（`-L`、SOCKS5プロキシ `-D`、リモートフォワード `-R`。待ち受けは両側ともループバックのみ。`~/.ssh/config` の `LocalForward` / `DynamicForward` / `RemoteForward` も反映）
 - **検索・タブ**: ⌘F 検索、タブの名前変更・複製・並べ替え、タブの色分け（接続ダイアログまたはタブの右クリックで設定。保存済みの接続や復元にも引き継ぐ）
 - **背景の不透明度**: 設定で端末の背景を半透明にし、ウィンドウの後ろを透かす（30〜100%）
 - **画像表示**: sixel（`img2sixel` など）と iTerm2 のインライン画像（`imgcat` など）を端末内に表示（サイズに上限あり）

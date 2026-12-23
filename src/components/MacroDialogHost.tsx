@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   answerMacroDialog,
+  stopMacroFromDialog,
   useCurrentMacroDialog,
   type PendingMacroDialog,
 } from "../lib/macro-dialog";
@@ -183,6 +184,17 @@ export function MacroDialogHost() {
             />
           </>
         )}
+        {/* ダイアログを出し続けるマクロでも、ここから止められる（ほかの操作はダイアログに遮られる）。
+            最初にフォーカスが当たらないよう、並びの最後に置く。 */}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="absolute right-3 top-3 text-xs text-neutral-400"
+          onClick={() => stopMacroFromDialog(pending.owner)}
+        >
+          マクロを停止
+        </Button>
       </DialogContent>
     </Dialog>
   );

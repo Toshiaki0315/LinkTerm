@@ -34,6 +34,26 @@ const setup = (sessionId: string | null = "s1", title = "alice@h") =>
   renderHook(() => useLogControl({ sessionId, title }));
 
 describe("useLogControl", () => {
+  it("再接続でセッションが変わったら、記録中の表示をやめて知らせる（新しいセッションは記録されていない）", async () => {
+    const { result, rerender } = renderHook(
+      ({ sessionId }: { sessionId: string | null }) =>
+        useLogControl({ sessionId, title: "t" }),
+      { initialProps: { sessionId: "s1" as string | null } },
+    );
+    await act(() => result.current.start(config));
+    expect(result.current.logging).toBe(true);
+    // 切断しただけでは、まだ知らせない。
+    rerender({ sessionId: null });
+    expect(result.current.logging).toBe(false);
+    rerender({ sessionId: "s2" });
+    expect(result.current.logging).toBe(false);
+    expect(result.current.error).toMatch(/ログの記録は止まっています/);
+    // 記録していなかったセッションの切り替わりでは、何も出さない。
+    act(() => result.current.clearError());
+    rerender({ sessionId: "s3" });
+    expect(result.current.error).toBeNull();
+  });
+
   it("開く: 既定のパスを取って、ダイアログの初期値にする", async () => {
     const { result } = setup();
     expect(result.current.dialogPath).toBeNull();

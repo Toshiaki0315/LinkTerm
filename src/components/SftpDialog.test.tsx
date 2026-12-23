@@ -268,6 +268,33 @@ describe("SftpDialog", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
+  it("確認の途中でフォルダーを移っても、上書きは確認したときのフォルダーへ送る", async () => {
+    api.sftpUpload
+      .mockResolvedValueOnce(ok("/home/u/up.txt", { exists: true }))
+      .mockResolvedValueOnce(ok("/home/u/up.txt"));
+    const { user } = await setup();
+    await act(async () => emitDrop(["/a/up.txt"]));
+    const box = await screen.findByRole("alertdialog");
+    await user.click(screen.getByRole("button", { name: "docs" }));
+    await screen.findByText("inner.md");
+    await user.click(within(box).getByRole("button", { name: "上書き" }));
+    await waitFor(() => expect(api.sftpUpload).toHaveBeenCalledTimes(2));
+    expect(api.sftpUpload.mock.calls[1][0]).toMatchObject({
+      remoteDir: "/home/u",
+      overwrite: true,
+    });
+  });
+
+  it("削除の確認の途中でフォルダーを移ったら、確認を取り消す（移った先の同名のものを消さない）", async () => {
+    const { user } = await setup();
+    await user.click(screen.getByRole("button", { name: "a.txt を削除" }));
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "docs" }));
+    await screen.findByText("inner.md");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(api.sftpRemove).not.toHaveBeenCalled();
+  });
+
   it("新しいフォルダーを作る", async () => {
     const { user } = await setup();
     await user.click(screen.getByRole("button", { name: "新しいフォルダー" }));

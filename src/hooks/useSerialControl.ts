@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useCallback, useState } from "react";
 import {
   sendBreak,
@@ -5,9 +6,6 @@ import {
   setDisplayMode,
   type ControlSignal,
 } from "../lib/terminal-api";
-
-const errorMessage = (e: unknown) =>
-  e instanceof Error ? e.message : String(e);
 
 const INITIAL_SIGNALS: Record<ControlSignal, boolean> = {
   dtr: true,

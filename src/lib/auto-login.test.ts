@@ -5,6 +5,7 @@ import {
   parseLoginScript,
   scriptUsesPassword,
   stripTerminalControls,
+  TerminalTextFilter,
 } from "./auto-login";
 
 describe("parseLoginScript", () => {
@@ -70,7 +71,47 @@ describe("stripTerminalControls", () => {
   });
 });
 
+describe("TerminalTextFilter", () => {
+  it("途中で切れて届いたエスケープシーケンスも、残さず取り除く", () => {
+    const f = new TerminalTextFilter();
+    expect(f.feed("a\u001b[3")).toBe("a");
+    expect(f.feed("1mlogin:")).toBe("login:");
+    // ウィンドウのタイトル（OSC）の中身を、画面の文字として扱わない。
+    expect(f.feed("\u001b]0;user@host: ~ $")).toBe("");
+    expect(f.feed(" x\u0007prompt")).toBe("prompt");
+    expect(f.feed("\u001b")).toBe("");
+    expect(f.feed("[0mok")).toBe("ok");
+    expect(f.feed("x\u001b]0;t\u001b")).toBe("x");
+    expect(f.feed("\\y")).toBe("y");
+  });
+
+  it("終わらないシーケンスを、際限なくためこまない", () => {
+    const f = new TerminalTextFilter();
+    expect(f.feed("\u001b]0;" + "t".repeat(5000))).toBe("");
+    // 打ち切ったあとは、ふつうの文字として読み直す。
+    expect(f.feed("abc")).toBe("abc");
+  });
+});
+
 describe("LoginRunner", () => {
+  it("タイトルなどの制御シーケンスが分かれて届いても、その中身には一致しない", () => {
+    const sent: string[] = [];
+    const runner = new LoginRunner({
+      steps: [{ wait: "$ ", send: "ls" }],
+      password: "",
+      send: (d) => sent.push(d),
+      onDone: () => {},
+      onTimeout: () => {},
+    });
+    runner.begin();
+    runner.feed("\u001b]0;user@host: ~ $");
+    runner.feed(" x\u0007");
+    expect(sent).toEqual([]);
+    runner.feed("host$ ");
+    expect(sent.length).toBe(1);
+    runner.stop();
+  });
+
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 

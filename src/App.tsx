@@ -1,3 +1,5 @@
+import { usePersistedList } from "./hooks/usePersistedList";
+import { errorMessage } from "./lib/errors";
 import {
   useCallback,
   useEffect,
@@ -38,7 +40,7 @@ import {
 } from "./lib/connection-schema";
 import { DEFAULT_SETTINGS, type Settings } from "./lib/settings";
 import {
-  MAX_RECENT,
+  mergeLoadedRecent,
   parseRecent,
   recordRecent,
   toStoredRecent,
@@ -49,7 +51,6 @@ import {
   broadcastTargets,
   type BroadcastMode,
 } from "./lib/broadcast";
-import type { HighlightRule } from "./lib/highlight";
 import { buildPaletteCommands } from "./lib/palette-commands";
 import {
   pasteToPane,
@@ -112,8 +113,6 @@ type DialogInitialValues = ComponentProps<
   typeof ConnectionDialog
 >["initialValues"];
 
-const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
 function App() {
   const [state, dispatch] = useReducer(tabsReducer, initialTabsState);
   /** 接続ダイアログの状態。`replaceTabId` があれば、送信時にそのタブを置き換える（再入力して再接続）。 */
@@ -134,7 +133,7 @@ function App() {
     try {
       setProfiles(await listProfiles());
     } catch (e) {
-      setNotice(`保存済みの接続を読み込めません: ${describe(e)}`);
+      setNotice(`保存済みの接続を読み込めません: ${errorMessage(e)}`);
     }
   }, []);
 
@@ -150,13 +149,13 @@ function App() {
         // 読み込み前に接続した分は、履歴の先頭に残したまま古い履歴をつなぐ。
         if (!cancelled)
           setRecent((r) => ({
-            list: [...r.list, ...parseRecent(raw)].slice(0, MAX_RECENT),
+            list: mergeLoadedRecent(r.list, parseRecent(raw)),
             dirty: r.dirty,
           }));
       })
       .catch((e: unknown) => {
         if (!cancelled)
-          setNotice(`最近使った接続を読み込めません: ${describe(e)}`);
+          setNotice(`最近使った接続を読み込めません: ${errorMessage(e)}`);
       });
     return () => {
       cancelled = true;
@@ -169,7 +168,7 @@ function App() {
     if (!recentDirty) return;
     const timer = setTimeout(() => {
       saveRecentConnections(JSON.parse(recentPayload)).catch((e: unknown) =>
-        setNotice(`最近使った接続を保存できません: ${describe(e)}`),
+        setNotice(`最近使った接続を保存できません: ${errorMessage(e)}`),
       );
     }, 200);
     return () => clearTimeout(timer);
@@ -199,102 +198,51 @@ function App() {
     reloadSshHosts();
   }, [reloadSshHosts]);
   /** 初期値から変えたショートカット。 */
-  const [keyOverrides, setKeyOverrides] = useState<
-    Array<{ id: string; binding: string }>
-  >([]);
+  const [keyOverrides, saveKeyOverrides] = usePersistedList({
+    load: getKeybindings,
+    save: saveKeybindings,
+    label: "ショートカット",
+    onError: setNotice,
+  });
   const bindings = useMemo(() => resolveBindings(keyOverrides), [keyOverrides]);
 
-  useEffect(() => {
-    let cancelled = false;
-    getKeybindings()
-      .then((list) => {
-        if (!cancelled) setKeyOverrides(list);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled)
-          setNotice(`ショートカットを読み込めません: ${describe(e)}`);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const onSaveBindings = useCallback(async (next: Bindings) => {
-    setKeyOverrides(await saveKeybindings(overridesOf(next)));
-  }, []);
+  const onSaveBindings = useCallback(
+    (next: Bindings) => saveKeyOverrides(overridesOf(next)),
+    [saveKeyOverrides],
+  );
 
   /** 同時入力の範囲。 */
   const [broadcast, setBroadcast] = useState<BroadcastMode>("off");
 
-  const [highlightRules, setHighlightRules] = useState<HighlightRule[]>([]);
+  const [highlightRules, onSaveHighlights] = usePersistedList({
+    load: getHighlightRules,
+    save: saveHighlightRules,
+    label: "ハイライト規則",
+    onError: setNotice,
+  });
   const [highlightsOpen, setHighlightsOpen] = useState(false);
   /** 通知するキーワードが見つかった、見ていないタブ。 */
   const [attention, setAttention] = useState<ReadonlySet<string>>(new Set());
-
-  useEffect(() => {
-    let cancelled = false;
-    getHighlightRules()
-      .then((list) => {
-        if (!cancelled) setHighlightRules(list);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled)
-          setNotice(`ハイライト規則を読み込めません: ${describe(e)}`);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const onSaveHighlights = useCallback(async (next: HighlightRule[]) => {
-    setHighlightRules(await saveHighlightRules(next));
-  }, []);
 
   const onAttention = useCallback((tabId: string) => {
     setAttention((s) => (s.has(tabId) ? s : new Set(s).add(tabId)));
   }, []);
 
-  const [snippets, setSnippets] = useState<Snippet[]>([]);
+  const [snippets, onSaveSnippets] = usePersistedList({
+    load: getSnippets,
+    save: saveSnippets,
+    label: "スニペット",
+    onError: setNotice,
+  });
   const [snippetsOpen, setSnippetsOpen] = useState(false);
 
-  useEffect(() => {
-    let cancelled = false;
-    getSnippets()
-      .then((list) => {
-        if (!cancelled) setSnippets(list);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setNotice(`スニペットを読み込めません: ${describe(e)}`);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const onSaveSnippets = useCallback(async (next: Snippet[]) => {
-    setSnippets(await saveSnippets(next));
-  }, []);
-
-  const [macros, setMacros] = useState<Macro[]>([]);
+  const [macros, onSaveMacros] = usePersistedList({
+    load: getMacros,
+    save: saveMacros,
+    label: "マクロ",
+    onError: setNotice,
+  });
   const [macrosOpen, setMacrosOpen] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    getMacros()
-      .then((list) => {
-        if (!cancelled) setMacros(list);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setNotice(`マクロを読み込めません: ${describe(e)}`);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const onSaveMacros = useCallback(async (next: Macro[]) => {
-    setMacros(await saveMacros(next));
-  }, []);
 
   /** 操作中のペインで、マクロを実行する。 */
   const onRunMacro = useCallback(
@@ -354,7 +302,7 @@ function App() {
         setSettings(loadedSettings);
       } else {
         notices.push(
-          `設定を読み込めません: ${describe(settingsResult.reason)}`,
+          `設定を読み込めません: ${errorMessage(settingsResult.reason)}`,
         );
       }
       let loadedProfiles: SavedProfile[] = [];
@@ -363,7 +311,7 @@ function App() {
         setProfiles(loadedProfiles);
       } else {
         notices.push(
-          `保存済みの接続を読み込めません: ${describe(profilesResult.reason)}`,
+          `保存済みの接続を読み込めません: ${errorMessage(profilesResult.reason)}`,
         );
       }
 
@@ -418,7 +366,7 @@ function App() {
             }
           } catch (e) {
             if (cancelled) return;
-            notices.push(`タブ構成を読み込めません: ${describe(e)}`);
+            notices.push(`タブ構成を読み込めません: ${errorMessage(e)}`);
           }
         } else if (startup.kind === "local") {
           openTab(connectionSchema.parse({ type: "local" }));
@@ -464,7 +412,7 @@ function App() {
     if (!saveLayout) return;
     const timer = setTimeout(() => {
       saveSessionState(JSON.parse(sessionPayload)).catch((e: unknown) =>
-        setNotice(`タブ構成を保存できません: ${describe(e)}`),
+        setNotice(`タブ構成を保存できません: ${errorMessage(e)}`),
       );
     }, 300);
     return () => clearTimeout(timer);
@@ -634,7 +582,7 @@ function App() {
             );
         })
         .catch((e: unknown) =>
-          setNotice(`スニペットを送れません: ${describe(e)}`),
+          setNotice(`スニペットを送れません: ${errorMessage(e)}`),
         );
     },
     [state.tabs, state.activeId],
@@ -676,8 +624,9 @@ function App() {
   }, [state.activeId]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      // ダイアログ表示中は入力を妨げない。
-      if (modalOpen) return;
+      // ダイアログ表示中は入力を妨げない。ペインが出すダイアログ（SFTP・ログ）も含める
+      // （転送の途中に ⌘W でペインを閉じて、転送を切ってしまわないように）。
+      if (modalOpen || document.querySelector('[role="dialog"]')) return;
       const action = shortcutFor(event, bindings);
       if (!action) return;
       event.preventDefault();
@@ -774,7 +723,7 @@ function App() {
         saveProfile(options.saveAs)
           .then(reloadProfiles)
           .catch((e: unknown) =>
-            setNotice(`接続の保存に失敗しました: ${describe(e)}`),
+            setNotice(`接続の保存に失敗しました: ${errorMessage(e)}`),
           );
       }
     },
@@ -824,7 +773,7 @@ function App() {
       deleteProfile(id)
         .then(reloadProfiles)
         .catch((e: unknown) =>
-          setNotice(`保存済みの接続を削除できません: ${describe(e)}`),
+          setNotice(`保存済みの接続を削除できません: ${errorMessage(e)}`),
         );
     },
     [reloadProfiles],

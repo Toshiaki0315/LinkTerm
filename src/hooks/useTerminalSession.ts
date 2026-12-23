@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   closeSession,
@@ -20,9 +21,6 @@ export interface UseTerminalSessionOptions {
 
 /** start 完了前に届いたイベントを保持する上限（暴走防止）。 */
 const MAX_EARLY_CHUNKS = 1024;
-
-const errorMessage = (e: unknown): string =>
-  e instanceof Error ? e.message : String(e);
 
 export function useTerminalSession({ onData }: UseTerminalSessionOptions) {
   const [status, setStatus] = useState<SessionStatus>("idle");

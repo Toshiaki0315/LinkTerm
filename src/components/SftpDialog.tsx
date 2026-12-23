@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
@@ -55,17 +56,22 @@ interface Transfer {
   message?: string;
 }
 
+/** 確認待ちの上書き。`dir` は、送ろうとしたときに表示していたフォルダー。 */
+interface PendingOverwrite {
+  localPath: string;
+  isDir: boolean;
+  dir: string;
+}
+
 type Confirm =
-  | { kind: "delete"; entry: RemoteEntry }
-  | { kind: "overwrite"; localPath: string; isDir: boolean };
+  | { kind: "delete"; entry: RemoteEntry; dir: string }
+  | ({ kind: "overwrite" } & PendingOverwrite);
 
 /** フォルダー転送の結果の説明（ファイル数と、転送しなかった数）。 */
 const treeNote = (r: { isDir: boolean; files: number; skipped: number }) =>
   r.isDir
     ? `（${r.files}ファイル${r.skipped > 0 ? `。${r.skipped}件はリンクなどのため転送せず` : ""}）`
     : "";
-
-const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** SSH 接続先のファイルの一覧・アップロード・ダウンロード（SFTP）。 */
 export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
@@ -78,9 +84,7 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [newFolder, setNewFolder] = useState<string | null>(null);
   /** 同名のファイルがあり、確認待ちのアップロード。 */
-  const overwriteQueue = useRef<Array<{ localPath: string; isDir: boolean }>>(
-    [],
-  );
+  const overwriteQueue = useRef<PendingOverwrite[]>([]);
   const pathRef = useRef<string | null>(null);
 
   const load = useCallback(
@@ -94,8 +98,12 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
         setPath(listing.path);
         setPathInput(listing.path);
         setEntries(listing.entries);
+        // 削除の確認は、表示中の一覧の項目についてのもの。別のフォルダーへ移ったら取り消す。
+        setConfirm((c) =>
+          c?.kind === "delete" && c.dir !== listing.path ? null : c,
+        );
       } catch (e) {
-        setError(describe(e));
+        setError(errorMessage(e));
       } finally {
         setLoading(false);
       }
@@ -116,9 +124,9 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
   );
 
   const upload = useCallback(
-    async (localPath: string, overwrite: boolean) => {
-      const dir = pathRef.current;
-      if (!sessionId || !dir) return;
+    // 送り先は呼び出し側が決める（確認や転送の途中でフォルダーを移っても、送り先を変えない）。
+    async (localPath: string, overwrite: boolean, dir: string) => {
+      if (!sessionId) return;
       const id = crypto.randomUUID();
       setTransfers((l) => [
         ...l,
@@ -141,10 +149,9 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
         if (result.exists) {
           // 上書きしてよいか確認する（まとめて落としたときは、順に聞く）。
           setTransfers((l) => l.filter((t) => t.id !== id));
-          overwriteQueue.current.push({ localPath, isDir: result.isDir });
-          setConfirm(
-            (c) => c ?? { kind: "overwrite", localPath, isDir: result.isDir },
-          );
+          const pending = { localPath, isDir: result.isDir, dir };
+          overwriteQueue.current.push(pending);
+          setConfirm((c) => c ?? { kind: "overwrite", ...pending });
           return;
         }
         patchTransfer(id, {
@@ -152,7 +159,7 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
           message: `${result.path}${treeNote(result)}`,
         });
       } catch (e) {
-        const message = describe(e);
+        const message = errorMessage(e);
         patchTransfer(id, {
           state: message.includes("中止") ? "cancelled" : "error",
           message,
@@ -164,7 +171,9 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
 
   const uploadAll = useCallback(
     async (paths: string[]) => {
-      for (const p of paths) await upload(p, false);
+      const dir = pathRef.current;
+      if (!dir) return;
+      for (const p of paths) await upload(p, false, dir);
       await load(pathRef.current ?? undefined);
     },
     [upload, load],
@@ -220,7 +229,7 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
         message: `保存先: ${saved.path}${treeNote(saved)}`,
       });
     } catch (e) {
-      const message = describe(e);
+      const message = errorMessage(e);
       patchTransfer(id, {
         state: message.includes("中止") ? "cancelled" : "error",
         message,
@@ -234,19 +243,19 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
     overwriteQueue.current.shift();
     const next = overwriteQueue.current[0];
     setConfirm(next ? { kind: "overwrite", ...next } : null);
-    if (yes) await upload(current.localPath, true);
+    if (yes) await upload(current.localPath, true, current.dir);
     if (!next) await load(pathRef.current ?? undefined);
   };
 
   const doDelete = async () => {
-    if (confirm?.kind !== "delete" || !sessionId || !path) return;
-    const entry = confirm.entry;
+    if (confirm?.kind !== "delete" || !sessionId) return;
+    const { entry, dir } = confirm;
     setConfirm(null);
     try {
-      await sftpRemove(sessionId, joinPath(path, entry.name), entry.isDir);
-      await load(path);
+      await sftpRemove(sessionId, joinPath(dir, entry.name), entry.isDir);
+      await load(pathRef.current ?? dir);
     } catch (e) {
-      setError(describe(e));
+      setError(errorMessage(e));
     }
   };
 
@@ -259,7 +268,7 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
       setNewFolder(null);
       await load(path);
     } catch (e) {
-      setError(describe(e));
+      setError(errorMessage(e));
     }
   };
 
@@ -268,7 +277,7 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
       const paths = await pickUploadFiles();
       if (paths.length > 0) await uploadAll(paths);
     } catch (e) {
-      setError(describe(e));
+      setError(errorMessage(e));
     }
   };
 
@@ -454,7 +463,9 @@ export function SftpDialog({ open, onOpenChange, sessionId, title }: Props) {
                       variant="ghost"
                       className="h-6 w-6"
                       aria-label={`${entry.name} を削除`}
-                      onClick={() => setConfirm({ kind: "delete", entry })}
+                      onClick={() =>
+                        path && setConfirm({ kind: "delete", entry, dir: path })
+                      }
                     >
                       <Trash2 className="h-4 w-4" />
                     </Button>

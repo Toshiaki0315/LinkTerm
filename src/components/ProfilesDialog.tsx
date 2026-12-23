@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useState } from "react";
 import {
   NO_FOLDER,
@@ -45,8 +46,6 @@ interface Draft {
   tags: string;
 }
 
-const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
 /** 保存済みの接続の一覧（フォルダー別）と、名前・フォルダー・タグの編集、削除。 */
 export function ProfilesDialog({
   open,
@@ -73,7 +72,7 @@ export function ProfilesDialog({
     try {
       setNotice(await action());
     } catch (e) {
-      setError(`${failure}: ${describe(e)}`);
+      setError(`${failure}: ${errorMessage(e)}`);
     }
   };
 
@@ -96,7 +95,7 @@ export function ProfilesDialog({
       setDraft(null);
       setError(null);
     } catch (e) {
-      setError(`保存できません: ${describe(e)}`);
+      setError(`保存できません: ${errorMessage(e)}`);
     }
   };
 

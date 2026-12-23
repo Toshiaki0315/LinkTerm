@@ -89,6 +89,25 @@ export function cancelMacroDialogs(owner: string): void {
   notify();
 }
 
+const stoppers = new Map<string, () => void>();
+
+/**
+ * マクロを止める手段を登録する（ダイアログの「マクロを停止」から呼ぶ）。
+ * 返す関数で登録を外す。
+ */
+export function registerMacroStop(owner: string, stop: () => void): () => void {
+  stoppers.set(owner, stop);
+  return () => {
+    if (stoppers.get(owner) === stop) stoppers.delete(owner);
+  };
+}
+
+/** そのマクロを止め、未回答の要求を取り消す。 */
+export function stopMacroFromDialog(owner: string): void {
+  stoppers.get(owner)?.();
+  cancelMacroDialogs(owner);
+}
+
 export const getCurrentMacroDialog = (): PendingMacroDialog | undefined =>
   queue[0];
 

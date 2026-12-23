@@ -3,6 +3,7 @@ import { connectionSchema, type ConnectionValues } from "./connection-schema";
 import {
   MAX_RECENT,
   connectionKey,
+  mergeLoadedRecent,
   parseRecent,
   recentLabel,
   recordRecent,
@@ -68,6 +69,21 @@ describe("recordRecent", () => {
     expect(list[0].usedAt).toBe(3);
   });
 
+  it("Telnet・シリアルの自動ログイン用パスワードも、履歴に残さない", () => {
+    const list = recordRecent(
+      [],
+      connectionSchema.parse({
+        type: "telnet",
+        host: "router",
+        port: 23,
+        loginScript: "Password: => {password}",
+        loginPassword: "hunter2",
+      }),
+      1,
+    );
+    expect(JSON.stringify(list)).not.toContain("hunter2");
+  });
+
   it("パスワード・パスフレーズは保存しない", () => {
     const list = recordRecent(
       [],
@@ -91,6 +107,19 @@ describe("recordRecent", () => {
     expect(list).toHaveLength(MAX_RECENT);
     expect(hostOf(list[0].values)).toBe(`h${MAX_RECENT + 2}`);
     expect(list.some((r) => hostOf(r.values) === "h0")).toBe(false);
+  });
+});
+
+describe("mergeLoadedRecent", () => {
+  it("読み込み前に接続した分を先頭に残し、同じ接続先は重ねない", () => {
+    const current = recordRecent([], ssh("a", { tabColor: "red" }), 9);
+    const loaded = [
+      { values: ssh("b"), usedAt: 2 },
+      { values: ssh("a"), usedAt: 1 },
+    ];
+    const merged = mergeLoadedRecent(current, loaded);
+    expect(merged.map((r) => hostOf(r.values))).toEqual(["a", "b"]);
+    expect(merged[0].usedAt).toBe(9);
   });
 });
 

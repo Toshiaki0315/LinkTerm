@@ -10,8 +10,9 @@
 /** そのまま書ける文字（ASCII）。それ以外の ASCII は退避する。 */
 const SAFE_ASCII = /[A-Za-z0-9_./~@%+=:,-]/;
 
+/** 制御文字（C0・DEL・C1。U+009B は 8 ビットの CSI）と、行区切り・段落区切り。 */
 // eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f]/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 /** パス1つを退避する。使えないパス（空・制御文字を含む）は `null`。 */
 export function quotePath(path: string): string | null {

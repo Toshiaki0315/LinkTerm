@@ -81,6 +81,35 @@ export function stripTerminalControls(text: string): string {
   );
 }
 
+/** 持ち越す、終わっていないシーケンスの長さの上限。超えたら、シーケンスではないとみなす。 */
+const MAX_PENDING_SEQUENCE_CHARS = 4096;
+/** 末尾にある、終わっていないエスケープシーケンス（ESC だけ・CSI の途中・OSC の途中）。 */
+const INCOMPLETE_SEQUENCE =
+  // eslint-disable-next-line no-control-regex
+  /\u001b(?:\[[0-?]*[ -/]*|\][^\u0007\u001b]*\u001b?)?$/;
+
+/**
+ * 出力を受け取りながら、画面制御を取り除いた文字列にする。
+ *
+ * 出力は任意の位置で分かれて届く。エスケープシーケンスが途中で切れたときは、続きが届くまで
+ * 持ち越す（そのまま通すと、ウィンドウのタイトルなどの中身が、画面の文字として照合されてしまう）。
+ */
+export class TerminalTextFilter {
+  private pending = "";
+
+  feed(text: string): string {
+    const combined = this.pending + text;
+    const cut = INCOMPLETE_SEQUENCE.exec(combined);
+    if (cut && combined.length - cut.index <= MAX_PENDING_SEQUENCE_CHARS) {
+      this.pending = combined.slice(cut.index);
+      return stripTerminalControls(combined.slice(0, cut.index));
+    }
+    // 長すぎるものは捨てる（終わらないシーケンスで、際限なくためこまない）。
+    this.pending = "";
+    return stripTerminalControls(cut ? combined.slice(0, cut.index) : combined);
+  }
+}
+
 export interface LoginRunnerOptions {
   steps: LoginStep[];
   /** `{password}` に置き換える値。 */
@@ -98,6 +127,7 @@ export interface LoginRunnerOptions {
 export class LoginRunner {
   private index = 0;
   private buffer = "";
+  private readonly filter = new TerminalTextFilter();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private finished = false;
   private begun = false;
@@ -120,7 +150,7 @@ export class LoginRunner {
   /** 画面に出た文字列を渡す。 */
   feed(text: string) {
     if (this.finished) return;
-    this.buffer = (this.buffer + stripTerminalControls(text)).slice(
+    this.buffer = (this.buffer + this.filter.feed(text)).slice(
       -MAX_BUFFER_CHARS,
     );
     if (this.begun) this.advance();

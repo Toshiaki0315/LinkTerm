@@ -44,6 +44,16 @@ describe("findMatches", () => {
     ]);
   });
 
+  it("照合に時間がかかりすぎる形の正規表現（繰り返しの入れ子）を拒否する", () => {
+    expect(
+      validateRule(rule({ pattern: "(\\w+\\s?)+$", regex: true })),
+    ).toMatch(/使えません/);
+    expect(validateRule(rule({ pattern: "(a+)+", regex: false }))).toBeNull();
+    expect(compileRules([rule({ pattern: "(a+)+b", regex: true })])).toEqual(
+      [],
+    );
+  });
+
   it("文字列は記号をそのまま探す。正規表現は式として扱う", () => {
     const plain = compileRules([rule({ pattern: "a.b(c)" })]);
     expect(findMatches("a.b(c) axb(c)", plain)).toHaveLength(1);
@@ -148,6 +158,16 @@ describe("OutputMatcher", () => {
     expect(m.feed("job comp")).toEqual([]);
     expect(m.feed("lete\n").map((r) => r.id)).toEqual(["n"]);
     expect(m.feed("next line\n")).toEqual([]);
+  });
+
+  it("CRLF の行がいくつ続いても、あとから届いた行の一致を見逃さない", () => {
+    const m = new OutputMatcher([notifyRule({ id: "n", pattern: "ERROR" })]);
+    for (let i = 0; i < 8; i++) {
+      expect(m.feed(`${"x".repeat(40)}\r\n`)).toEqual([]);
+    }
+    expect(m.feed("ERROR\r\n").map((r) => r.id)).toEqual(["n"]);
+    // 報告済みの一致を、次の出力でもう一度報告しない。
+    expect(m.feed("ok\r\n")).toEqual([]);
   });
 
   it("行をまたいで一致させない", () => {

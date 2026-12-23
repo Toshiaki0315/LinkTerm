@@ -1,7 +1,8 @@
-import { stripTerminalControls } from "../auto-login";
+import { TerminalTextFilter } from "../auto-login";
 import { TtlError } from "./errors";
 import { evalExpr, type Env, type Value } from "./expr";
 import type { Arg, Program, Stmt } from "./parser";
+import { checkRegexSubject, compileRegex } from "./regex";
 import {
   checksum,
   crc16,
@@ -80,7 +81,6 @@ export const DEFAULT_MAX_STEPS = 2_000_000;
 const MAX_BUFFER = 65_536;
 /** この数の命令ごとに、ほかの処理（画面・停止の操作）に実行を明け渡す。 */
 const YIELD_EVERY = 2_000;
-const MAX_REGEX_CHARS = 500;
 /** 配列の要素数の上限。 */
 const MAX_ARRAY_SIZE = 10_000;
 /** `getver` が返す、Tera Term 互換のバージョン。 */
@@ -123,6 +123,21 @@ const REGEX_TOKENS = new Set([
   "NONE",
 ]);
 
+/** 変数・配列の要素に入れられる文字列の長さの上限（メモリを使い切らせない）。 */
+export const MAX_STRING_CHARS = 1_000_000;
+/** `setTimeout` が扱える最長の時間。これを超えると、すぐに発火してしまう。 */
+const MAX_TIMER_MS = 2_147_483_647;
+
+const clampTimer = (ms: number) => Math.min(ms, MAX_TIMER_MS);
+
+function checkLength(name: string, value: Value): void {
+  if (typeof value === "string" && value.length > MAX_STRING_CHARS) {
+    throw new TtlError(
+      `${name} に入れる文字列が長すぎます（${MAX_STRING_CHARS}文字まで）`,
+    );
+  }
+}
+
 /** バージョン（`4.108` のような点区切り）を比べる。a が古ければ -1、同じなら 0、新しければ 1、読めなければ -2。 */
 function compareVersion(a: string, b: string): number {
   const pa = a.split(".").map(Number);
@@ -156,6 +171,7 @@ export class TtlRunner {
     { type: "int" | "str"; data: Value[] }
   >();
   private buf = "";
+  private readonly filter = new TerminalTextFilter();
   private started = false;
   private stopped = false;
   private pc = 0;
@@ -189,7 +205,7 @@ export class TtlRunner {
 
   /** 受け取った出力（端末に表示される文字）を渡す。`wait` などが照合する。 */
   feed(text: string): void {
-    this.buf = (this.buf + stripTerminalControls(text)).slice(-MAX_BUFFER);
+    this.buf = (this.buf + this.filter.feed(text)).slice(-MAX_BUFFER);
     this.onData?.();
   }
 
@@ -239,6 +255,7 @@ export class TtlRunner {
         `配列 ${name} には${arr.type === "int" ? "整数" : "文字列"}だけ入れられます`,
       );
     }
+    checkLength(name, value);
     arr.data[index] = value;
   }
 
@@ -249,6 +266,7 @@ export class TtlRunner {
         `配列 ${name} には代入できません（${name}[0] のように書きます）`,
       );
     }
+    checkLength(name, value);
     this.vars.set(name, value);
   }
 
@@ -385,8 +403,9 @@ export class TtlRunner {
           throw new TtlError("next に対応する for が実行されていません");
         this.forFrames.length = at + 1;
         const frame = this.forFrames[at];
+        // 終わりの判定は、あふれる前の値でする（32ビットに折り返した値で比べると、終わらなくなる）。
         const v = this.int(this.env.get(frame.name), "next") + frame.step;
-        this.vars.set(frame.name, v);
+        this.vars.set(frame.name, v | 0);
         if (frame.step > 0 ? v <= frame.to : v >= frame.to) {
           this.next = stmt.startTo + 1;
         } else {
@@ -801,6 +820,7 @@ export class TtlRunner {
         const head = cur.slice(0, index - 1);
         const tail = cur.slice(index - 1);
         const replacement = str(3);
+        checkRegexSubject(name, tail);
         const m = re.exec(tail);
         if (!m) {
           setResult(0);
@@ -824,7 +844,9 @@ export class TtlRunner {
         setResult(str(0).indexOf(str(1)) + 1);
         return;
       case "strmatch": {
-        const m = this.regex(name, str(1)).exec(str(0));
+        const subject = str(0);
+        checkRegexSubject(name, subject);
+        const m = this.regex(name, str(1)).exec(subject);
         if (m) {
           this.vars.set("matchstr", m[0]);
           for (let i = 1; i <= 9; i++)
@@ -1079,36 +1101,22 @@ export class TtlRunner {
   }
 
   private regex(name: string, pattern: string): RegExp {
-    if (pattern.length > MAX_REGEX_CHARS) {
-      throw new TtlError(
-        `${name}: 正規表現が長すぎます（${MAX_REGEX_CHARS}文字まで）`,
-      );
-    }
     try {
-      return this.compile(pattern);
+      return compileRegex(pattern, this.regexOptions);
     } catch (e) {
-      throw new TtlError(
-        `${name}: 正規表現が正しくありません: ${e instanceof Error ? e.message : String(e)}`,
-      );
+      if (e instanceof TtlError) throw new TtlError(`${name}: ${e.message}`);
+      throw e;
     }
   }
 
-  /** 不正・長すぎる正規表現は、例外にせず `null`（`strreplace` の result -1 用）。 */
+  /** 使えない正規表現は、例外にせず `null`（`strreplace` の result -1 用）。 */
   private tryRegex(pattern: string): RegExp | null {
-    if (pattern.length > MAX_REGEX_CHARS) return null;
     try {
-      return this.compile(pattern);
-    } catch {
-      return null;
+      return compileRegex(pattern, this.regexOptions);
+    } catch (e) {
+      if (e instanceof TtlError) return null;
+      throw e;
     }
-  }
-
-  private compile(pattern: string): RegExp {
-    const { ignoreCase, dotAll, asis } = this.regexOptions;
-    const source = asis
-      ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      : pattern;
-    return new RegExp(source, `${ignoreCase ? "i" : ""}${dotAll ? "s" : ""}`);
   }
 
   /** `regexoption`: 文法・文字コード・オプションを決める（指定のたびに、初期値から決め直す）。 */
@@ -1236,7 +1244,9 @@ export class TtlRunner {
         if (find()) finish(true);
       };
       this.cancelWait = () => finish(false);
-      if (timeoutMs > 0) timer = setTimeout(() => finish(false), timeoutMs);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => finish(false), clampTimer(timeoutMs));
+      }
     });
   }
 
@@ -1247,7 +1257,7 @@ export class TtlRunner {
         const timer = setTimeout(() => {
           this.cancelWait = null;
           resolve();
-        }, ms);
+        }, clampTimer(ms));
         this.cancelWait = () => {
           clearTimeout(timer);
           this.cancelWait = null;

@@ -8,6 +8,7 @@ import {
   parseSavedValues,
   defaultConnectionValues,
   toStartRequest,
+  blankSecrets,
   isSecretMissing,
   requiresSecretAtOpen,
   stripSecrets,
@@ -759,6 +760,42 @@ describe("自動ログイン（Telnet / シリアル）", () => {
       loginScript: script,
     });
     expect(s.success).toBe(false);
+  });
+
+  it("blankSecrets: 秘密情報を空にする。パスフレーズ付きの鍵は、入力が要ることだけを残す", () => {
+    const key = connectionSchema.parse(
+      ssh({ authKind: "keyFile", keyPath: "/k", passphrase: "pp" }),
+    );
+    expect(isSecretMissing(key)).toBe(false);
+    const blank = blankSecrets(key);
+    expect(JSON.stringify(blank)).not.toContain('pp"');
+    // 消したあとは、入力し直すまで接続できない（パスフレーズなしで再接続を繰り返さない）。
+    expect(isSecretMissing(blank)).toBe(true);
+    expect(requiresSecretAtOpen(stripSecrets(key))).toBe(true);
+    const restored = parseSavedValues(stripSecrets(key));
+    expect(restored && isSecretMissing(restored)).toBe(true);
+    // 入力し直せば接続でき、次に消したときも同じ扱いになる。
+    const retyped = { ...blank, passphrase: "pp2" } as typeof key;
+    expect(isSecretMissing(retyped)).toBe(false);
+    expect(isSecretMissing(blankSecrets(retyped))).toBe(true);
+
+    // パスフレーズなしの鍵・エージェントは、消しても入力を求めない。
+    const plainKey = connectionSchema.parse(
+      ssh({ authKind: "keyFile", keyPath: "/k", password: "" }),
+    );
+    expect(isSecretMissing(blankSecrets(plainKey))).toBe(false);
+    expect(blankSecrets(plainKey)).toEqual(plainKey);
+
+    const telnet = connectionSchema.parse({
+      type: "telnet",
+      host: "h",
+      port: 23,
+      loginScript: "P: => {password}",
+      loginPassword: "x",
+    });
+    expect(blankSecrets(telnet)).toMatchObject({ loginPassword: "" });
+    const local = connectionSchema.parse({ type: "local" });
+    expect(blankSecrets(local)).toBe(local);
   });
 
   it("requiresSecretAtOpen / isSecretMissing", () => {

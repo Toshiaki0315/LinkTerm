@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { useState } from "react";
 import { PLAIN_TEXT_PROPS } from "../lib/text-input";
 import {
@@ -43,8 +44,6 @@ export function validateSnippet(s: Snippet): string | null {
   return null;
 }
 
-const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
 /** スニペットの一覧・追加・編集・削除。 */
 export function SnippetsDialog({
   open,
@@ -62,7 +61,7 @@ export function SnippetsDialog({
       setError(null);
       return true;
     } catch (e) {
-      setError(`保存できません: ${describe(e)}`);
+      setError(`保存できません: ${errorMessage(e)}`);
       return false;
     }
   };

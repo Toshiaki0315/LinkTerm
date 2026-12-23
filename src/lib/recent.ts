@@ -1,4 +1,5 @@
 import {
+  blankSecrets,
   connectionTitle,
   parseSavedValues,
   stripSecrets,
@@ -46,12 +47,29 @@ export function recordRecent(
   if (values.type === "local") return list;
   const key = connectionKey(values);
   const kept = list.filter((r) => connectionKey(r.values) !== key);
-  // 秘密情報は取り除く（SSH は空の値に戻す）。
-  const safe: ConnectionValues =
-    values.type === "ssh"
-      ? { ...values, password: "", passphrase: "" }
-      : values;
-  return [{ values: safe, usedAt: now }, ...kept].slice(0, MAX_RECENT);
+  // 秘密情報は、接続の種類を問わず取り除く。
+  return [{ values: blankSecrets(values), usedAt: now }, ...kept].slice(
+    0,
+    MAX_RECENT,
+  );
+}
+
+/**
+ * 起動時に読み込んだ履歴を、いまの履歴（読み込み前に接続した分）の後ろへつなぐ。
+ * 同じ接続先は、いまの履歴のもの（新しいほう）だけを残す。
+ */
+export function mergeLoadedRecent(
+  current: RecentEntry[],
+  loaded: RecentEntry[],
+): RecentEntry[] {
+  const seen = new Set(current.map((r) => connectionKey(r.values)));
+  const older = loaded.filter((r) => {
+    const key = connectionKey(r.values);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return [...current, ...older].slice(0, MAX_RECENT);
 }
 
 /** 保存された履歴を読み込む。検証できない項目は捨てる。 */

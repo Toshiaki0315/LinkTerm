@@ -12,7 +12,11 @@ import { LoginRunner, parseLoginScript } from "../lib/auto-login";
 import { OutputMatcher, type HighlightRule } from "../lib/highlight";
 import { NOTIFY_INTERVAL_MS, Throttle, notifyMatch } from "../lib/notify";
 import { exportText } from "../lib/export-text";
-import { cancelMacroDialogs, showMacroDialog } from "../lib/macro-dialog";
+import {
+  cancelMacroDialogs,
+  registerMacroStop,
+  showMacroDialog,
+} from "../lib/macro-dialog";
 import { parseProgram } from "../lib/ttl/parser";
 import { TtlError } from "../lib/ttl/errors";
 import { TtlRunner } from "../lib/ttl/runner";
@@ -517,6 +521,7 @@ export function TerminalTab({
         random: (max) => Math.floor(Math.random() * max),
       });
       macroRef.current = { runner, name: macro.name, owner };
+      const unregisterStop = registerMacroStop(owner, () => runner.stop());
       setMacroNotice(null);
       setMacroView({ name: macro.name, line: 0 });
       void runner
@@ -525,6 +530,7 @@ export function TerminalTab({
         })
         .then((result) => {
           keyboardEnabled.current = true;
+          unregisterStop();
           cancelMacroDialogs(owner);
           if (macroRef.current?.owner === owner) macroRef.current = null;
           if (!mountedRef.current) return;
